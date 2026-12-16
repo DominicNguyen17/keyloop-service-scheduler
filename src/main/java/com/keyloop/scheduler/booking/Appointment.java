@@ -57,6 +57,9 @@ public class Appointment {
 	@ManyToOne(fetch = FetchType.LAZY, optional = false)
 	private ServiceBay serviceBay;
 
+	/** SHA-256 of the booking reference; the reference itself is never stored. */
+	private byte[] bookingReferenceHash;
+
 	private Instant startTime;
 
 	private Instant endTime;

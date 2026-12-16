@@ -24,9 +24,10 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
- * Read-only reference data for the frontend test harness: {@code GET /api/v1/dealerships},
- * {@code /service-types} and {@code /customers}. Every list and nested list is sorted by id; the
- * expected JSON is built from ids looked up by natural key, never hard-coded.
+ * Read-only reference data for the frontend test harness: {@code GET /api/v1/dealerships} and
+ * {@code /service-types}. Every list and nested list is sorted by id; the expected JSON is built from ids looked
+ * up by natural key, never hard-coded. The dealership's country code (Phase 5) is used to read phone numbers and is
+ * not part of this response.
  * <p>
  * Not {@code @Transactional}, like the other API tests; {@code IT API} fixture rows are deleted around
  * every test.
@@ -110,8 +111,8 @@ class ReferenceDataApiIT {
 	@Test
 	void shouldIncludeInactiveBaysAndTechniciansSortedByIdNotName() throws Exception {
 		// Given — inactive ones created first with names sorting LAST, so id order differs from name order
-		long dealership = id("INSERT INTO dealership (name, time_zone, opens_at, closes_at) "
-				+ "VALUES ('IT API Reference', 'Europe/Berlin', '07:00', '19:30') RETURNING id");
+		long dealership = id("INSERT INTO dealership (name, time_zone, country_code, opens_at, closes_at) "
+				+ "VALUES ('IT API Reference', 'Europe/Berlin', 'DE', '07:00', '19:30') RETURNING id");
 		long closedBay = fixtureBay(dealership, "IT API Z Closed Bay", false);
 		long openBay = fixtureBay(dealership, "IT API A Open Bay", true);
 		long inactiveTech = fixtureTechnician(dealership, "IT API Z Inactive Tech", false, oilChange, fullService);
@@ -161,34 +162,7 @@ class ReferenceDataApiIT {
 			.andExpect(content().json(expected, JsonCompareMode.STRICT));
 	}
 
-	// ── GET /customers ─────────────────────────────────────────────────────
-
-	@Test
-	void shouldListCustomersWithVehiclesSortedByIdAndWithoutEmail() throws Exception {
-		// Given — vehicles were seeded in VIN order, so John's Jaguar has a lower id than his Focus
-		String expected = """
-				[
-				  {"id": %d, "name": "John Carter", "vehicles": [
-				     {"id": %d, "vin": "SAJAA01T5HA123456", "make": "Jaguar", "model": "XE"},
-				     {"id": %d, "vin": "WF0XXXGCDX1234567", "make": "Ford",   "model": "Focus"}]},
-				  {"id": %d, "name": "Maria Rossi", "vehicles": [
-				     {"id": %d, "vin": "ZFA31200000123456", "make": "Fiat", "model": "500"}]},
-				  {"id": %d, "name": "Lena Fischer", "vehicles": [
-				     {"id": %d, "vin": "WBA8E9C50GK123456", "make": "BMW",        "model": "3 Series"},
-				     {"id": %d, "vin": "WVWZZZ1KZ8W123456", "make": "Volkswagen", "model": "Golf"}]}
-				]""".formatted(
-				customer("john.carter@example.com"), vehicle("SAJAA01T5HA123456"), vehicle("WF0XXXGCDX1234567"),
-				customer("maria.rossi@example.com"), vehicle("ZFA31200000123456"),
-				customer("lena.fischer@example.com"), vehicle("WBA8E9C50GK123456"), vehicle("WVWZZZ1KZ8W123456"));
-
-		// When
-		ResultActions result = mvc.perform(get("/api/v1/customers"));
-
-		// Then — STRICT, so an "email" field would fail the comparison
-		result.andExpect(status().isOk())
-			.andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
-			.andExpect(content().json(expected, JsonCompareMode.STRICT));
-	}
+	// GET /customers was removed with guest booking (Phase 5): see GuestBookingApiIT.
 
 	// ── helpers ────────────────────────────────────────────────────────────
 
@@ -224,14 +198,6 @@ class ReferenceDataApiIT {
 
 	private long serviceType(String code) {
 		return id("SELECT id FROM service_type WHERE code = ?", code);
-	}
-
-	private long customer(String email) {
-		return id("SELECT id FROM customer WHERE email = ?", email);
-	}
-
-	private long vehicle(String vin) {
-		return id("SELECT id FROM vehicle WHERE vin = ?", vin);
 	}
 
 	private long technician(String name) {

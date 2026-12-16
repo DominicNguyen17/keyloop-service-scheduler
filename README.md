@@ -2,7 +2,7 @@
 
 Keyloop technical assessment, **Scenario A: The Unified Service Scheduler**. This is a Spring Boot backend that books a dealership service appointment for a vehicle **only if a qualified technician and a service bay are both free for the whole service duration**. It then saves an appointment that links the customer, vehicle, technician and bay.
 
-The brief asks for a scheduler that **replaces manual booking**, so customers book online themselves, as guests, without phoning or visiting the dealership. That guest-booking design is approved and is the next phase (Phase 5, see [Planned, not built yet](#planned-not-built-yet)). **Today's build** still books by customer id and vehicle id; everything under [Build, run and test](#build-run-and-test) describes what runs today.
+The brief asks for a scheduler that **replaces manual booking**, so customers book **online, as guests**: they give their name, phone number and car, without phoning or visiting the dealership, and get a booking confirmation with a private booking reference.
 
 The backend is the deliverable. A small test-harness UI is included to try it out (see [Frontend test harness](#frontend-test-harness)).
 
@@ -12,7 +12,7 @@ The backend is the deliverable. A small test-harness UI is included to try it ou
 | [`docs/implementation-plan.md`](docs/implementation-plan.md) | The phased TDD plan and the requirement → test traceability table |
 | [`docs/ai-log.md`](docs/ai-log.md) | A record of every meaningful AI interaction: prompts, decisions, and what was revised |
 
-**Stack:** Java 17, Spring Boot 4.2, Spring Data JPA, PostgreSQL 17, Flyway, Lombok, MapStruct, JUnit 5, Testcontainers, Docker Compose, Maven wrapper.
+**Stack:** Java 17, Spring Boot 4.2, Spring Data JPA, PostgreSQL 17, Flyway, Lombok, MapStruct, Google libphonenumber, JUnit 5, Testcontainers, Docker Compose, Maven wrapper.
 
 ## Build, run and test
 
@@ -54,7 +54,7 @@ docker compose up -d
 ./mvnw spring-boot:run
 ```
 
-Flyway creates the schema and loads demo data on startup: 2 dealerships, their bays and technicians with skills, 4 service types, and 3 customers with 5 vehicles. Then open:
+Flyway creates the schema and loads demo data on startup: 2 dealerships, their bays and technicians with skills, 4 service types, and 3 customers with 5 vehicles (phone numbers and plates are listed under [Demo data](#demo-data)). Then open:
 
 - `http://localhost:8080/`: the frontend test harness
 - `http://localhost:8080/actuator/health`: health check
@@ -77,119 +77,63 @@ Flyway creates the schema and loads demo data on startup: 2 dealerships, their b
 
 ### Try the API with cURL
 
-```powershell
-curl.exe -i -X POST http://localhost:8080/api/v1/appointments -H "Content-Type: application/json" -d '{"dealershipId":1,"customerId":1,"vehicleId":1,"serviceTypeId":1,"startTime":"2099-01-05T09:00:00Z"}'
-```
-
-The command above is for Windows PowerShell 5.1. In bash or Git Bash:
-
-```bash
-curl -i -X POST http://localhost:8080/api/v1/appointments -H 'Content-Type: application/json' -d '{"dealershipId":1,"customerId":1,"vehicleId":1,"serviceTypeId":1,"startTime":"2099-01-05T09:00:00Z"}'
-```
-
-The response is `201 Created`, with a `Location` header and the appointment, including the technician and bay the server assigned. Send the same request again and you get `409` with code `VEHICLE_ALREADY_BOOKED`.
-
-> This id-based request is what the code accepts **today**. Phase 5 replaces it with the guest-booking request (contact details and a plate, no ids); the planned examples are under [Planned, not built yet](#planned-not-built-yet).
-
-| Method | Path | Purpose |
-|---|---|---|
-| POST | `/api/v1/appointments` | Book an appointment |
-| GET | `/api/v1/appointments/{id}` | Fetch one appointment |
-| GET | `/api/v1/appointments?dealershipId=&date=` | A dealership's appointments on a local date |
-| GET | `/api/v1/dealerships`, `/api/v1/service-types`, `/api/v1/customers` | Read-only demo reference data |
-
-In Phase 5, `GET /api/v1/appointments/{id}` and `GET /api/v1/customers` are removed, because sequential ids are guessable and the customer list exposes personal data. Bookings are then looked up by booking reference.
-
-Errors use RFC 9457 `application/problem+json` with a machine-readable `code` and a human-readable `detail`. The full contract is in [`docs/system-design.md` §6](docs/system-design.md).
-
-## Business rules
-
-The rules the backend enforces today. Each rule has a test. The reasoning behind each assumption is in [`docs/system-design.md` §2](docs/system-design.md).
-
-- **Duration comes from the service type.** `end = start + duration`. The client never sends the duration or the end time.
-- **The server assigns the technician and the bay.** The client cannot choose them. The choice is not random: the server takes the **lowest-id free** qualified technician and the **lowest-id free** bay, so the same request against the same schedule always gives the same result.
-- **Qualified technician:** works at that dealership, is active, and has the skill for the service type. **Bay:** any active bay at the dealership.
-- **Free for the whole duration.** Any overlap blocks the booking. Times are half-open `[start, end)`, so back-to-back bookings (one ends at 10:00, the next starts at 10:00) are allowed.
-- **Opening hours** are checked in the dealership's own time zone. The appointment must start and end inside them on the same local day. Daylight-saving changes are handled.
-- **The start time** must be in the future, an ISO-8601 timestamp with an offset (e.g. `2099-01-05T09:00:00Z`), and on a whole minute.
-- **The vehicle must belong to the customer** and **cannot have two overlapping confirmed appointments**, at any dealership.
-- **Cancelled appointments never block**, and **inactive technicians and bays are never used**.
-
-The checks run in this order, and the first failure is returned:
-
-| # | Check | Status | `code` |
-|---|---|---|---|
-| 1 | Request is well formed | 400 | `VALIDATION_FAILED` / `MALFORMED_REQUEST` |
-| 2 | Dealership, service type, customer and vehicle exist | 404 | `NOT_FOUND` |
-| 3 | Start time is in the future | 422 | `START_IN_PAST` |
-| 4 | Fits in opening hours | 422 | `OUTSIDE_OPENING_HOURS` |
-| 5 | Vehicle belongs to the customer | 422 | `VEHICLE_NOT_OWNED_BY_CUSTOMER` |
-| 6 | An active technician at the dealership has the skill | 422 | `SERVICE_NOT_OFFERED` |
-| 7 | Vehicle has no overlapping confirmed appointment | 409 | `VEHICLE_ALREADY_BOOKED` |
-| 8 | A qualified technician and a bay are both free | 409 | `NO_CAPACITY` |
-
-**Concurrent requests:** when many requests race for the last free slot, exactly one wins and the rest get the same 409 the normal check would give (`NO_CAPACITY` or `VEHICLE_ALREADY_BOOKED`). No request gets a 500, and no booking is lost. Bookings at one dealership run one at a time, while different dealerships run in parallel. The same vehicle can never be double-booked, even at two dealerships at once.
-
-### Planned, not built yet
-
-**Phase 5: guest booking.** The rules below are designed and approved ([`docs/system-design.md`](docs/system-design.md) §2, §5, §6) but **not built**, and the example requests have **not been run**. They move to the sections above once Phase 5 is built and each one has been run.
-
-- **Customers book as guests:** name and phone are required, email is optional. No account, no login. The client never sends a customer id or a vehicle id.
-- **Returning customers are matched by phone number.** The number is normalised to E.164 with Google's libphonenumber; a number without a country code is read in the dealership's country (Keyloop London `GB`, Keyloop Berlin `DE`). A matched customer's stored name and email are **never overwritten**. An invalid number is rejected with 400 `VALIDATION_FAILED`. The phone number is **not verified** (no SMS code in the MVP).
-- **Vehicles are identified by registration plate**, normalised to upper case without spaces or hyphens (`ab12 cde` → `AB12CDE`). Plate, make and model are required; VIN is optional. An unknown plate creates a vehicle for this customer. A plate of **another customer** is rejected with 422 `VEHICLE_NOT_OWNED_BY_CUSTOMER`. Ownership is **never transferred**; a matched vehicle is never overwritten. Personalised plates, plate transfers and plate reuse are known limits (design doc §10.1).
-- **A rejected booking keeps nothing:** no customer or vehicle is left behind.
-- **Confirmation:** the `201` returns a booking reference, the dealership, vehicle, service type and times. No email or SMS is sent. The reference is shown **once**; only its hash is stored, so **a lost reference cannot be recovered** in the MVP.
-- **Booking reference instead of ids:** view with `GET /api/v1/appointments/{reference}` (Phase 5) and cancel with `POST /api/v1/appointments/{reference}/cancel` (Phase 6). Sequential ids are never public, and no id-based cancel will be built.
-
-Order of checks after Phase 5 (first failure wins):
-
-| # | Check | Status | `code` |
-|---|---|---|---|
-| 1 | Request is well formed, required fields present | 400 | `VALIDATION_FAILED` / `MALFORMED_REQUEST` |
-| 2 | Dealership and service type exist | 404 | `NOT_FOUND` |
-| 3 | Phone number is valid for the dealership's country; plate is valid | 400 | `VALIDATION_FAILED` |
-| 4 | Start time is in the future | 422 | `START_IN_PAST` |
-| 5 | Fits in opening hours | 422 | `OUTSIDE_OPENING_HOURS` |
-| 6 | Plate is not registered to another customer | 422 | `VEHICLE_NOT_OWNED_BY_CUSTOMER` |
-| 7 | An active technician at the dealership has the skill | 422 | `SERVICE_NOT_OFFERED` |
-| 8 | Vehicle has no overlapping confirmed appointment | 409 | `VEHICLE_ALREADY_BOOKED` |
-| 9 | A qualified technician and a bay are both free | 409 | `NO_CAPACITY` |
-
-**Demo data after Phase 5** (fictional numbers that pass libphonenumber validation):
-
-| Customer | Phone | Vehicles (plate: make model) |
-|---|---|---|
-| John Carter | `+447700900123` (UK: `07700 900123`) | `LD19 KXP`: Ford Focus; `LD21 JGX`: Jaguar XE |
-| Maria Rossi | `+447700900456` (UK: `07700 900456`) | `MR68 FIA`: Fiat 500 |
-| Lena Fischer | `+4915123456789` (Germany: `0151 23456789`) | `B-LF 1234`: Volkswagen Golf; `B-LF 5678`: BMW 3 Series |
-
-**Planned test scenarios** (not run yet). Each body is sent with `POST /api/v1/appointments`, for example in bash: `curl -i -X POST http://localhost:8080/api/v1/appointments -H 'Content-Type: application/json' -d @request.json`. Dealership 1 is Keyloop London; service type 1 is an oil change.
-
-a. **New customer, new vehicle:** expect `201` with a `bookingReference`; a new customer with phone `+447700900789` and a new vehicle `AB12CDE` are created.
+Save this request body as `a.json` (dealership 1 is Keyloop London; service type 1 is an oil change):
 
 ```json
 { "dealershipId": 1, "serviceTypeId": 1, "startTime": "2099-01-05T09:00:00Z",
-  "customer": { "name": "Ana Silva", "phone": "07700 900789", "email": "ana@example.com" },
+  "customer": { "name": "Ana Silva", "phone": "07400 111222", "email": "ana@example.com" },
   "vehicle":  { "registration": "ab12 cde", "make": "Tesla", "model": "Model 3" } }
 ```
 
-b. **Returning customer, another appointment:** John Carter's number in international format, with his Jaguar. Expect `201`; no new customer or vehicle, and John's stored name and email stay as they are even though the request says "Johnny".
+Then, in Windows PowerShell:
+
+```powershell
+curl.exe -i -X POST http://localhost:8080/api/v1/appointments -H "Content-Type: application/json" -d "@a.json"
+```
+
+In bash or Git Bash:
+
+```bash
+curl -i -X POST http://localhost:8080/api/v1/appointments -H 'Content-Type: application/json' -d @a.json
+```
+
+The response is `201 Created` with the booking confirmation. The reference is random, so yours will differ:
+
+```json
+{"bookingReference":"idp3HjKMREZ_IhrLNMZzsg","status":"CONFIRMED","dealership":{"id":1,"name":"Keyloop London","timeZone":"Europe/London"},"vehicle":{"registration":"AB12CDE","make":"Tesla","model":"Model 3"},"serviceType":{"id":1,"code":"OIL_CHANGE","name":"Oil change","durationMinutes":30},"startTime":"2099-01-05T09:00:00Z","endTime":"2099-01-05T09:30:00Z"}
+```
+
+A new customer (phone `+447400111222`) and a new vehicle (`AB12CDE`) were created. Look the booking up with `GET http://localhost:8080/api/v1/appointments/<bookingReference>`. Send the same request again and you get `409` `VEHICLE_ALREADY_BOOKED`.
+
+#### Test scenarios
+
+Each body below is sent the same way (`-d "@b.json"` and so on). These are the exact responses from a fresh start (`./mvnw spring-boot:test-run`) after running scenario a.
+
+**b. Returning customer, another appointment.** John Carter's number in international format, with his Jaguar and a different first name:
 
 ```json
 { "dealershipId": 1, "serviceTypeId": 1, "startTime": "2099-01-05T11:00:00Z",
-  "customer": { "name": "Johnny Carter", "phone": "+44 7700 900123" },
+  "customer": { "name": "Johnny Carter", "phone": "+44 7400 123456" },
   "vehicle":  { "registration": "LD21 JGX", "make": "Jaguar", "model": "XE" } }
 ```
 
-c. **Plate owned by another customer:** a new phone number with John Carter's Ford. Expect `422` `VEHICLE_NOT_OWNED_BY_CUSTOMER`, detail `Vehicle LD19KXP is registered to another customer. Ownership changes are made by the dealership, not through online booking.`, and nothing written.
+`201`, with `"vehicle":{"registration":"LD21JGX","make":"Jaguar","model":"XE"}`. No customer or vehicle is created, and John's stored name and email stay unchanged.
+
+**c. A plate owned by another customer.** A new phone number with John Carter's Ford:
 
 ```json
 { "dealershipId": 1, "serviceTypeId": 1, "startTime": "2099-01-05T13:00:00Z",
-  "customer": { "name": "Sam Taylor", "phone": "07700 900999" },
+  "customer": { "name": "Sam Taylor", "phone": "07400 333444" },
   "vehicle":  { "registration": "LD19 KXP", "make": "Ford", "model": "Focus" } }
 ```
 
-d. **Invalid phone number:** expect `400` `VALIDATION_FAILED`, with the entry `customer.phone '12345' is not a valid phone number for GB (the dealership's country)`.
+```json
+{"detail":"Vehicle LD19KXP is registered to another customer. Ownership changes are made by the dealership, not through online booking.","status":422,"title":"Unprocessable Content","code":"VEHICLE_NOT_OWNED_BY_CUSTOMER"}
+```
+
+Nothing is written: no customer, vehicle or appointment.
+
+**d. An invalid phone number:**
 
 ```json
 { "dealershipId": 1, "serviceTypeId": 1, "startTime": "2099-01-05T15:00:00Z",
@@ -197,9 +141,77 @@ d. **Invalid phone number:** expect `400` `VALIDATION_FAILED`, with the entry `c
   "vehicle":  { "registration": "AB12 CDE", "make": "Tesla", "model": "Model 3" } }
 ```
 
-**Phase 6:** cancel by booking reference, and free start times (`GET /api/v1/dealerships/{id}/availability`).
+```json
+{"detail":"Request has invalid fields: customer.phone '12345' is not a valid phone number for GB (the dealership's country)","status":400,"title":"Bad Request","code":"VALIDATION_FAILED","errors":[{"field":"customer.phone","message":"'12345' is not a valid phone number for GB (the dealership's country)"}]}
+```
 
-**Out of scope for the MVP:** authentication and staff logins, SMS one-time codes and email verification, real email or SMS confirmations, rate limiting, vehicle ownership transfer and DMS/CRM integration. Also not modelled: technician shifts, leave, per-weekday hours, bay types, and choosing a technician or bay. All are listed under future work in the design doc.
+#### Demo data
+
+| Customer | Phone | Vehicles (plate: make model) |
+|---|---|---|
+| John Carter | `+447400123456` (UK: `07400 123456`) | `LD19 KXP`: Ford Focus; `LD21 JGX`: Jaguar XE |
+| Maria Rossi | `+447400654321` (UK: `07400 654321`) | `MR68 FIA`: Fiat 500 |
+| Lena Fischer | `+4915123456789` (Germany: `0151 23456789`) | `B-LF 1234`: Volkswagen Golf; `B-LF 5678`: BMW 3 Series |
+
+Dealership 1 is Keyloop London (`GB`, 08:00–18:00), dealership 2 is Keyloop Berlin (`DE`, 07:30–17:30). The numbers are libphonenumber's example ranges.
+
+#### Endpoints
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/api/v1/appointments` | Book as a guest; returns the confirmation with the booking reference |
+| GET | `/api/v1/appointments/{reference}` | The booking confirmation, by booking reference |
+| GET | `/api/v1/appointments?dealershipId=&date=` | A dealership's day for the harness: times, service, technician, bay, status. No customer or vehicle data |
+| GET | `/api/v1/dealerships`, `/api/v1/service-types` | Read-only demo reference data |
+
+There is no endpoint that takes a sequential appointment id, and no customer list: ids are guessable and the list would expose personal data.
+
+Errors use RFC 9457 `application/problem+json` with a machine-readable `code` and a human-readable `detail`. The full contract is in [`docs/system-design.md` §6](docs/system-design.md).
+
+## Business rules
+
+The rules the backend enforces. Each rule has a test. The reasoning behind each assumption is in [`docs/system-design.md` §2](docs/system-design.md), and the order of checks in §5.
+
+**Booking as a guest**
+- **No account and no ids.** The request carries the customer's name and phone (required) and email (optional), and the car's plate, make and model (required) and VIN (optional). The client never sends a customer id or a vehicle id.
+- **Returning customers are matched by phone number.** It is normalised to E.164 with Google's libphonenumber. A number without a country code is read in the dealership's country (London `GB`, Berlin `DE`), so `07400 123456` and `+44 7400 123456` are the same customer. A matched customer's stored name and email are **never overwritten**. The phone number is **not verified** (no SMS code in the MVP).
+- **Vehicles are identified by registration plate**, normalised to upper case without spaces or hyphens (`ab12 cde` → `AB12CDE`). An unknown plate creates a vehicle for this customer. A plate of **another customer** is rejected (422 `VEHICLE_NOT_OWNED_BY_CUSTOMER`); ownership is **never transferred**. A matched vehicle is never overwritten, and a VIN sent with it is ignored. A new plate whose VIN is already on another vehicle is rejected (422 `VIN_ALREADY_REGISTERED`). VINs are accepted in any case and stored in upper case.
+- **Input limits:** name 100, email 254, make 50, model 50, phone 32 and plate 20 characters. No control characters in name, email, make or model. A blank email counts as none. A number whose E.164 form has more than 15 digits is invalid.
+- **A rejected booking keeps nothing:** no customer or vehicle is left behind.
+- **Confirmation and booking reference:** the `201` returns a random booking reference (22 characters), the dealership, vehicle, service type and times. The reference is shown **once**; only its SHA-256 hash is stored, so **a lost reference cannot be recovered**. No email or SMS is sent. An unknown reference gives 404 `No appointment matches this booking reference`, without repeating the reference.
+
+**Scheduling**
+- **Duration comes from the service type.** `end = start + duration`. The client never sends the duration or the end time.
+- **The server assigns the technician and the bay.** The client cannot choose them. The choice is not random: the server takes the **lowest-id free** qualified technician and the **lowest-id free** bay, so the same request against the same schedule always gives the same result.
+- **Qualified technician:** works at that dealership, is active, and has the skill for the service type. **Bay:** any active bay at the dealership.
+- **Free for the whole duration.** Any overlap blocks the booking. Times are half-open `[start, end)`, so back-to-back bookings (one ends at 10:00, the next starts at 10:00) are allowed.
+- **Opening hours** are checked in the dealership's own time zone. The appointment must start and end inside them on the same local day. Daylight-saving changes are handled.
+- **The start time** must be in the future, an ISO-8601 timestamp with an offset (e.g. `2099-01-05T09:00:00Z`), and on a whole minute.
+- **A vehicle cannot have two overlapping confirmed appointments**, at any dealership.
+- **Cancelled appointments never block**, and **inactive technicians and bays are never used**.
+
+The checks run in this order, and the first failure is returned:
+
+| # | Check | Status | `code` |
+|---|---|---|---|
+| 1 | Request is well formed: required fields, limits, formats | 400 | `VALIDATION_FAILED` / `MALFORMED_REQUEST` |
+| 2 | Dealership and service type exist | 404 | `NOT_FOUND` |
+| 3 | Phone number is valid (read in the dealership's country); plate is valid | 400 | `VALIDATION_FAILED` |
+| 4 | Start time is in the future | 422 | `START_IN_PAST` |
+| 5 | Fits in opening hours | 422 | `OUTSIDE_OPENING_HOURS` |
+| 6 | A new plate's VIN is not on another vehicle; the plate is not another customer's | 422 | `VIN_ALREADY_REGISTERED` / `VEHICLE_NOT_OWNED_BY_CUSTOMER` |
+| 7 | An active technician at the dealership has the skill | 422 | `SERVICE_NOT_OFFERED` |
+| 8 | Vehicle has no overlapping confirmed appointment | 409 | `VEHICLE_ALREADY_BOOKED` |
+| 9 | A qualified technician and a bay are both free | 409 | `NO_CAPACITY` |
+
+Step 3 needs the dealership's country, so it runs after step 2. A request with a format error *and* an invalid phone number therefore gets two 400s in turn: first the format error, then the phone.
+
+**Concurrent requests:** when many requests race for the last free slot, exactly one wins and the rest get the same 409 the normal check would give (`NO_CAPACITY` or `VEHICLE_ALREADY_BOOKED`). No request gets a 500, and no booking is lost. Bookings at one dealership run one at a time, while different dealerships run in parallel. The same vehicle can never be double-booked, even at two dealerships at once. First-time bookings that race with the same new phone number or plate never create a duplicate customer or vehicle.
+
+### Planned, not built yet
+
+- **Phase 6:** cancel by booking reference (`POST /api/v1/appointments/{reference}/cancel`), and free start times (`GET /api/v1/dealerships/{id}/availability`). There will never be a cancel by id.
+- **Out of scope for the MVP:** authentication and staff logins, SMS one-time codes and email verification, real email or SMS confirmations, rate limiting, vehicle ownership transfer and DMS/CRM integration. Also not modelled: technician shifts, leave, per-weekday hours, bay types, and choosing a technician or bay. All are listed under future work in the design doc, with the accepted risks of guest booking (§10.1).
 
 ## Tests
 
@@ -207,20 +219,16 @@ The suite validates the core business logic at three levels:
 
 | Level | Classes | What it proves |
 |---|---|---|
-| Unit (pure logic, milliseconds) | `IntervalTest`, `OpeningHoursTest`, `ResourceAllocatorTest` | Overlap rules, opening hours across time zones and DST, lowest-id assignment, free-slot generation |
-| Database constraints | `AppointmentConstraintIT`, `PersistenceMappingIT` | PostgreSQL itself rejects overlapping appointments for a technician, bay or vehicle (SQLSTATE `23P01`), **even when inserts bypass the application** |
-| Concurrency | `ConcurrentBookingIT`, `ConstraintBackstopApiIT` | 20 real HTTP requests released together, each scenario repeated 5 times: exact 201/409 counts and no 500s. Two deterministic tests prove the dealership lock and the vehicle lock are each required. When the database itself rejects an overlap, the client still gets a clean 409 |
-| API (end to end) | `AppointmentApiIT`, `AppointmentApiErrorsIT`, `AppointmentListApiIT`, `ReferenceDataApiIT`, `UnexpectedErrorApiIT`, `ServiceSchedulerApplicationIT` | Every business rule and error above, with the exact status, `code` and message. Each failed request is also checked to write no row |
+| Unit (pure logic, milliseconds) | `IntervalTest`, `OpeningHoursTest`, `ResourceAllocatorTest`, `PhoneNumberNormalizerTest`, `RegistrationPlateTest`, `BookingReferenceTest` | Overlap rules, opening hours across time zones and DST, lowest-id assignment, free-slot generation; phone numbers read in the dealership's country and too-long numbers rejected; plate normalisation; booking references that are random, 22 characters and stored only as a SHA-256 hash |
+| Database constraints | `AppointmentConstraintIT`, `PersistenceMappingIT` | PostgreSQL itself rejects overlapping appointments for a technician, bay or vehicle (SQLSTATE `23P01`), **even when inserts bypass the application**. It also rejects a duplicate phone, plate, VIN or booking-reference hash (`23505`), and a phone, plate or country code that is not normalised (`23514`). The demo data is checked row by row |
+| Concurrency | `ConcurrentBookingIT`, `ConstraintBackstopApiIT` | 20 real HTTP requests released together, each scenario repeated 5 times: exact 201/409 counts and no 500s. Two deterministic tests prove the dealership lock and the vehicle lock are each required. First-time guests racing with the same new phone, plate or VIN never create a duplicate and never get a 500. When the database itself rejects an overlap, the client still gets a clean 409, and a just-created customer and vehicle are rolled back |
+| API (end to end) | `GuestBookingApiIT`, `AppointmentApiIT`, `AppointmentApiErrorsIT`, `AppointmentListApiIT`, `ReferenceDataApiIT`, `UnexpectedErrorApiIT`, `ServiceSchedulerApplicationIT` | Every business rule and error above, including scenarios a–d and the order of checks, with the exact status, `code` and message. Each failed request is also checked to write no appointment, customer or vehicle. No response contains an internal id |
 
 Integration tests run against real PostgreSQL, never H2, because H2 cannot enforce exclusion constraints.
 
-**Planned (Phase 5, not written yet):** `PhoneNumberNormalizerTest`, `RegistrationPlateTest` and `BookingReferenceTest` (unit); `GuestBookingApiIT` (the guest-booking rules and the four scenarios above); new cases in `ConcurrentBookingIT` (parallel first-time bookings create one customer and one vehicle) and `AppointmentConstraintIT` (unique and normalised phone and plate). The existing API tests move to the guest-booking request.
-
 ## Frontend test harness
 
-A single page served at `http://localhost:8080/` (`src/main/resources/static/index.html`, plain HTML/CSS/JS, no build step). It lets you book appointments from the demo data, see every API response and error exactly as returned, view a dealership's day as a timeline per technician and bay, and look up appointments.
-
-Today it picks the customer and vehicle from dropdowns that list all demo customers, which only suits testing. **In Phase 5** the dropdowns are replaced by a guest-booking form (name, phone, optional email, plate, make, model, optional VIN), the page shows the booking confirmation with its reference, and a "manage booking" box looks a booking up by reference (cancel is added in Phase 6). It never shows other customers' data.
+A single page served at `http://localhost:8080/` (`src/main/resources/static/index.html`, plain HTML/CSS/JS, no build step). It lets you book as a guest (name, phone, optional email, plate, make, model, optional VIN), see the booking confirmation with its reference, look a booking up by reference, view a dealership's day as a timeline per technician and bay, and see every API response and error exactly as returned. It never shows other customers' data. Cancel arrives in Phase 6.
 
 - The frontend is intended primarily as a testing and demonstration interface for the backend, not a full production frontend.
 - The backend is the primary deliverable. The frontend is deliberately simple, with no business logic in the client: it sends requests and shows the API's answers unchanged.
@@ -261,6 +269,8 @@ The full step-by-step record is in [`docs/ai-log.md`](docs/ai-log.md). This sect
   - Spring's own errors had no `code`.
 - **Wrong AI suggestions caught by tests.** In Phase 0, the orchestrating AI suggested a time-zone fix (a static initializer). It passed one test but left the database session in the wrong zone. The UTC tests exposed it, and it was replaced with an `EnvironmentPostProcessor`.
 - **Manual checks.** The running app was exercised through the test-harness UI, and each error message was compared with the API contract.
+- **Claims checked against the real library, not taken on trust.** In Phase 5 the AI first picked UK "drama" numbers (`07700 900xxx`) as demo phones. Running them through libphonenumber before any test was written showed they are rejected as invalid, so the docs were changed first. Later a reviewer suspected that a valid long German number would cause a 500. The same check confirmed it (`030 1234567890123` is valid but 18 characters in E.164), and it became a failing test before the fix.
+- **Two reviews, one red/green round.** After Phase 5 went green, `code-reviewer` and `qa-subagent` reviewed it in parallel. Their findings became new tests first. 25 of them failed and were then fixed: two 500s, unbounded input echoed in errors, a blank email stored as `''`, and a misleading country in phone errors. The rest passed straight away and stay as regression pins: three races, order-of-checks pairs, and the 404 that must not echo a booking reference.
 - **Honest log.** Mistakes are kept visible. One example: an AI summary that understated a review blocker was corrected in the log, with a note explaining the correction.
 
 ### Quality: how I ensured the final quality

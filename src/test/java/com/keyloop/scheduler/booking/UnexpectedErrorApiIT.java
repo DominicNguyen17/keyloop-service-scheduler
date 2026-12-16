@@ -41,16 +41,12 @@ class UnexpectedErrorApiIT {
 
 	@Test
 	void shouldReturnGeneric500WithoutInternalsWhenBookingFailsUnexpectedly() throws Exception {
-		// Given — a valid request (London, John's Focus, OIL_CHANGE, Monday 09:00) whose technician lookup blows up
+		// Given — a valid guest booking (London, John and his Focus, OIL_CHANGE, Monday 09:00) whose technician
+		// lookup blows up
 		when(technicians.findQualifiedActiveIds(anyLong(), anyLong()))
 			.thenThrow(new IllegalStateException("boom SELECT * FROM secret"));
-		String json = """
-				{"dealershipId": %d, "customerId": %d, "vehicleId": %d, "serviceTypeId": %d,
-				 "startTime": "2099-01-05T09:00:00Z"}
-				""".formatted(id("SELECT id FROM dealership WHERE name = 'Keyloop London'"),
-				id("SELECT id FROM customer WHERE email = 'john.carter@example.com'"),
-				id("SELECT id FROM vehicle WHERE vin = 'WF0XXXGCDX1234567'"),
-				id("SELECT id FROM service_type WHERE code = 'OIL_CHANGE'"));
+		String json = Guest.JOHN_FOCUS.json(id("SELECT id FROM dealership WHERE name = 'Keyloop London'"),
+				id("SELECT id FROM service_type WHERE code = 'OIL_CHANGE'"), "2099-01-05T09:00:00Z");
 
 		// When
 		MvcResult result = mvc.perform(post("/api/v1/appointments").contentType(MediaType.APPLICATION_JSON).content(json))

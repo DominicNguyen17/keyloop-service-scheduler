@@ -11,13 +11,12 @@ import org.springframework.data.jpa.repository.Query;
 /** Overlap predicates are half-open, {@code start < :end AND end > :start}, like {@link Interval#overlaps}. */
 public interface AppointmentRepository extends JpaRepository<Appointment, Long> {
 
-	/** Loads everything the API response shows in one query. */
-	@Override
-	@EntityGraph(attributePaths = { "dealership", "vehicle", "serviceType", "technician", "serviceBay" })
-	Optional<Appointment> findById(Long id);
+	/** The appointment booked with the reference whose SHA-256 is {@code hash}, with what the confirmation shows. */
+	@EntityGraph(attributePaths = { "dealership", "vehicle", "serviceType" })
+	Optional<Appointment> findByBookingReferenceHash(byte[] hash);
 
 	/** Appointments of every status at the dealership starting in {@code [from, to)}, by start time then id. */
-	@EntityGraph(attributePaths = { "dealership", "vehicle", "serviceType", "technician", "serviceBay" })
+	@EntityGraph(attributePaths = { "serviceType", "technician", "serviceBay" })
 	@Query("""
 			select a from Appointment a
 			where a.dealership.id = :dealershipId and a.startTime >= :from and a.startTime < :to

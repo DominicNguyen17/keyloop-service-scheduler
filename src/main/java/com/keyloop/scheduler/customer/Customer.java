@@ -20,6 +20,10 @@ public class Customer {
 
 	private String name;
 
+	/** E.164, unique: the customer's matching key. */
+	private String phone;
+
+	/** Optional contact data, not identity. */
 	private String email;
 
 }

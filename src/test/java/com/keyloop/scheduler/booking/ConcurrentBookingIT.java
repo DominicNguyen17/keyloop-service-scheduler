@@ -46,9 +46,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  * race each other for the same slot, which is what the test needs.
  * <p>
  * Every scenario uses its own {@code IT API} dealerships, technicians, bays, customers and vehicles, so the
- * capacity is exact and independent of the seed. Except in the same-vehicle scenario, each request books a
- * different vehicle so the vehicle rule cannot interfere. Not {@code @Transactional}: the rows are written by
- * the server's threads, so they are deleted around every test instead.
+ * capacity is exact and independent of the seed. Except in the same-vehicle and first-time-guest scenarios, each
+ * request books a different vehicle so the vehicle rule cannot interfere. Requests carry the guest-booking body
+ * (Phase 5): the guest's phone and plate. Not {@code @Transactional}: the rows are written by the server's
+ * threads, so they are deleted around every test instead.
  * <p>
  * A {@code 23P01} raised by the database must give the same 409 {@code code} and {@code detail} as the
  * service's own pre-check, so the exact counts below hold whichever path caught the race.
@@ -65,6 +66,13 @@ class ConcurrentBookingIT {
 	private static final String NO_CAPACITY_DETAIL =
 			"No qualified technician and service bay are both free from %s to %s (Europe/London) on " + DAY
 					+ " at dealership %d";
+
+	/** A first-time guest, as typed (national phone, plate in lower case with a hyphen and a space) and as stored. */
+	private static final String NEW_PHONE = "07400 200001";
+	private static final String NEW_PHONE_E164 = "+447400200001";
+	private static final String NEW_PLATE = "it-race 1";
+	private static final String NEW_PLATE_NORMALISED = "ITRACE1";
+	private static final String RACE_VIN = "1HGCM82633A004352";
 
 	private static final HttpClient HTTP = HttpClient.newBuilder()
 		.version(HttpClient.Version.HTTP_1_1)
@@ -148,11 +156,11 @@ class ConcurrentBookingIT {
 		long second = fixtureDealership("IT API Race Vehicle B");
 		fixtureBay(second, "IT API Bay B");
 		fixtureTechnician(second, "IT API Tech B");
-		long customer = fixtureCustomer(0);
-		long vehicle = fixtureVehicle(customer, 0);
+		Booking fixture = newCustomerBooking(first, 0);
+		long vehicle = vehicleId(fixture.plate());
 		List<Booking> bookings = new ArrayList<>();
 		for (int i = 0; i < REQUESTS; i++) {
-			bookings.add(new Booking(i % 2 == 0 ? first : second, customer, vehicle));
+			bookings.add(new Booking(i % 2 == 0 ? first : second, fixture.phone(), fixture.plate()));
 		}
 
 		// When
@@ -160,10 +168,71 @@ class ConcurrentBookingIT {
 
 		// Then
 		assertThat(statusCounts(outcomes)).containsExactlyInAnyOrderEntriesOf(Map.of(201, 1L, 409, 19L));
-		assertConflicts(outcomes, "VEHICLE_ALREADY_BOOKED",
-				booking -> "Vehicle with id %d already has a confirmed appointment overlapping the requested time"
-					.formatted(vehicle));
+		assertConflicts(outcomes, "VEHICLE_ALREADY_BOOKED", ConcurrentBookingIT::alreadyBookedDetail);
 		assertThat(id("SELECT count(*) FROM appointment WHERE vehicle_id = ? AND status = 'CONFIRMED'", vehicle))
+			.isEqualTo(1);
+	}
+
+	// ── first-time guests racing (Phase 5) ─────────────────────────────────
+	// Requests at ONE dealership are serialised by its lock before the customer and vehicle are looked up, so only
+	// requests at different dealerships race on the unique phone and plate. Each race therefore alternates between
+	// two dealerships.
+
+	@RepeatedTest(5)
+	void shouldCreateOneCustomerAndOneVehicleWhenFirstTimeBookingsWithSamePhoneAndPlateRaceAtDifferentTimes()
+			throws Exception {
+		// Given — a phone and plate nobody has; twenty non-overlapping 30-minute slots from 08:00 to 18:00,
+		// alternating between two dealerships with one technician and one bay each
+		long first = fixtureDealership("IT API Race Guest A");
+		fixtureBay(first, "IT API Bay A");
+		fixtureTechnician(first, "IT API Tech A");
+		long second = fixtureDealership("IT API Race Guest B");
+		fixtureBay(second, "IT API Bay B");
+		fixtureTechnician(second, "IT API Tech B");
+		LocalTime eight = LocalTime.of(8, 0);
+		List<Booking> bookings = new ArrayList<>();
+		for (int i = 0; i < REQUESTS; i++) {
+			bookings.add(new Booking(i % 2 == 0 ? first : second, NEW_PHONE, NEW_PLATE, eight.plusMinutes(30L * i)));
+		}
+
+		// When
+		List<Outcome> outcomes = race(bookings);
+
+		// Then — every booking confirmed, all on the one customer and the one vehicle; no unique violation leaked
+		assertThat(statusCounts(outcomes)).containsExactlyInAnyOrderEntriesOf(Map.of(201, (long) REQUESTS));
+		assertThat(id("SELECT count(*) FROM customer WHERE phone = ?", NEW_PHONE_E164)).isEqualTo(1);
+		assertThat(id("SELECT count(*) FROM vehicle WHERE registration = ?", NEW_PLATE_NORMALISED)).isEqualTo(1);
+		long customer = customerId(NEW_PHONE_E164);
+		long vehicle = vehicleId(NEW_PLATE_NORMALISED);
+		assertThat(id("SELECT customer_id FROM vehicle WHERE id = ?", vehicle)).isEqualTo(customer);
+		assertThat(id("SELECT count(*) FROM appointment WHERE customer_id = ? AND vehicle_id = ? AND status = 'CONFIRMED'",
+				customer, vehicle)).isEqualTo(REQUESTS);
+	}
+
+	@RepeatedTest(5)
+	void shouldConfirmExactlyOneBookingWhenFirstTimeBookingsWithSamePhoneAndPlateRaceForTheSameTime()
+			throws Exception {
+		// Given — a phone and plate nobody has; both dealerships have a free slot at 09:00
+		long first = fixtureDealership("IT API Race Guest A");
+		fixtureBay(first, "IT API Bay A");
+		fixtureTechnician(first, "IT API Tech A");
+		long second = fixtureDealership("IT API Race Guest B");
+		fixtureBay(second, "IT API Bay B");
+		fixtureTechnician(second, "IT API Tech B");
+		List<Booking> bookings = new ArrayList<>();
+		for (int i = 0; i < REQUESTS; i++) {
+			bookings.add(new Booking(i % 2 == 0 ? first : second, NEW_PHONE, NEW_PLATE));
+		}
+
+		// When
+		List<Outcome> outcomes = race(bookings);
+
+		// Then — one winner; every loser is told its vehicle is booked, never a 500 from a unique violation
+		assertThat(statusCounts(outcomes)).containsExactlyInAnyOrderEntriesOf(Map.of(201, 1L, 409, 19L));
+		assertConflicts(outcomes, "VEHICLE_ALREADY_BOOKED", ConcurrentBookingIT::alreadyBookedDetail);
+		assertThat(id("SELECT count(*) FROM customer WHERE phone = ?", NEW_PHONE_E164)).isEqualTo(1);
+		assertThat(id("SELECT count(*) FROM vehicle WHERE registration = ?", NEW_PLATE_NORMALISED)).isEqualTo(1);
+		assertThat(id("SELECT count(*) FROM appointment WHERE vehicle_id = ?", vehicleId(NEW_PLATE_NORMALISED)))
 			.isEqualTo(1);
 	}
 
@@ -242,6 +311,85 @@ class ConcurrentBookingIT {
 		assertThat(confirmedRows(dealership)).containsExactly(onlyPair, onlyPair);
 	}
 
+	@RepeatedTest(5)
+	void shouldGiveTheNewPlateToExactlyOneOfManyNewCustomersRacingForIt() throws Exception {
+		// Given — one new plate, twenty different new phones, alternating between two dealerships
+		long first = fixtureDealership("IT API Race Guest A");
+		fixtureBay(first, "IT API Bay A");
+		fixtureTechnician(first, "IT API Tech A");
+		long second = fixtureDealership("IT API Race Guest B");
+		fixtureBay(second, "IT API Bay B");
+		fixtureTechnician(second, "IT API Tech B");
+		List<Booking> bookings = new ArrayList<>();
+		for (int i = 0; i < REQUESTS; i++) {
+			bookings.add(new Booking(i % 2 == 0 ? first : second, "+4474003%05d".formatted(i), "it-race 2"));
+		}
+
+		// When
+		List<Outcome> outcomes = race(bookings);
+
+		// Then — one owner; everyone else is told the plate is someone else's; the losers' customers rolled back
+		assertThat(statusCounts(outcomes)).containsExactlyInAnyOrderEntriesOf(Map.of(201, 1L, 422, 19L));
+		assertRejections(outcomes, 422, "VEHICLE_NOT_OWNED_BY_CUSTOMER", booking -> "Vehicle ITRACE2 is registered "
+				+ "to another customer. Ownership changes are made by the dealership, not through online booking.");
+		assertThat(id("SELECT count(*) FROM vehicle WHERE registration = 'ITRACE2'")).isEqualTo(1);
+		assertThat(jdbc.queryForList("SELECT id FROM customer WHERE phone LIKE '+4474003%'", Long.class))
+			.containsExactly(id("SELECT customer_id FROM vehicle WHERE registration = 'ITRACE2'"));
+	}
+
+	@RepeatedTest(5)
+	void shouldRegisterTheNewVinOnExactlyOneOfManyNewPlatesRacingForIt() throws Exception {
+		// Given — twenty new guests with different phones and plates, all with the same new VIN
+		long first = fixtureDealership("IT API Race Guest A");
+		fixtureBay(first, "IT API Bay A");
+		fixtureTechnician(first, "IT API Tech A");
+		long second = fixtureDealership("IT API Race Guest B");
+		fixtureBay(second, "IT API Bay B");
+		fixtureTechnician(second, "IT API Tech B");
+		List<Booking> bookings = new ArrayList<>();
+		for (int i = 0; i < REQUESTS; i++) {
+			bookings.add(new Booking(i % 2 == 0 ? first : second, "+4474004%05d".formatted(i),
+					"ITVIN%02d".formatted(i), NINE, RACE_VIN));
+		}
+
+		// When
+		List<Outcome> outcomes = race(bookings);
+
+		// Then
+		assertThat(statusCounts(outcomes)).containsExactlyInAnyOrderEntriesOf(Map.of(201, 1L, 422, 19L));
+		assertRejections(outcomes, 422, "VIN_ALREADY_REGISTERED",
+				booking -> "VIN " + RACE_VIN + " is already registered to another vehicle");
+		assertThat(id("SELECT count(*) FROM vehicle WHERE vin = ?", RACE_VIN)).isEqualTo(1);
+		assertThat(id("SELECT count(*) FROM vehicle WHERE registration LIKE 'ITVIN%'")).isEqualTo(1);
+		assertThat(id("SELECT count(*) FROM customer WHERE phone LIKE '+4474004%'")).isEqualTo(1);
+	}
+
+	@RepeatedTest(5)
+	void shouldCreateOneCustomerWithManyVehiclesWhenOneNewGuestBooksManyNewPlatesAtOnce() throws Exception {
+		// Given — one new phone, twenty new plates, non-overlapping slots from 08:00, two dealerships
+		long first = fixtureDealership("IT API Race Guest A");
+		fixtureBay(first, "IT API Bay A");
+		fixtureTechnician(first, "IT API Tech A");
+		long second = fixtureDealership("IT API Race Guest B");
+		fixtureBay(second, "IT API Bay B");
+		fixtureTechnician(second, "IT API Tech B");
+		LocalTime eight = LocalTime.of(8, 0);
+		List<Booking> bookings = new ArrayList<>();
+		for (int i = 0; i < REQUESTS; i++) {
+			bookings.add(new Booking(i % 2 == 0 ? first : second, "07400 500001", "it-multi %02d".formatted(i),
+					eight.plusMinutes(30L * i)));
+		}
+
+		// When
+		List<Outcome> outcomes = race(bookings);
+
+		// Then
+		assertThat(statusCounts(outcomes)).containsExactlyInAnyOrderEntriesOf(Map.of(201, (long) REQUESTS));
+		assertThat(id("SELECT count(*) FROM customer WHERE phone = '+447400500001'")).isEqualTo(1);
+		assertThat(id("SELECT count(*) FROM vehicle WHERE customer_id = ?", customerId("+447400500001")))
+			.isEqualTo(REQUESTS);
+	}
+
 	// ── deterministic lock tests ───────────────────────────────────────────
 	// A race cannot prove the locks are needed: without them the 23P01 backstop returns the same 409. These
 	// tests hold the row lock from a plain JDBC transaction instead. The holder uses FOR NO KEY UPDATE: it
@@ -266,10 +414,12 @@ class ConcurrentBookingIT {
 				try (Statement insert = holder.createStatement()) {
 					insert.executeUpdate("""
 							INSERT INTO appointment (dealership_id, customer_id, vehicle_id, service_type_id,
-							                         technician_id, service_bay_id, start_time, end_time, status)
-							VALUES (%d, %d, %d, %d, %d, %d, '%s', '%s', 'CONFIRMED')
-							""".formatted(dealership, held.customer(), held.vehicle(), oilChange, technician1, bay1,
-							startTime(held), DAY + "T09:30:00Z"));
+							                         technician_id, service_bay_id, start_time, end_time, status,
+							                         booking_reference_hash)
+							VALUES (%d, %d, %d, %d, %d, %d, '%s', '%s', 'CONFIRMED',
+							        sha256(convert_to(gen_random_uuid()::text, 'UTF8')))
+							""".formatted(dealership, customerId(held.phone()), vehicleId(held.plate()), oilChange,
+							technician1, bay1, startTime(held), DAY + "T09:30:00Z"));
 				}
 
 				// When — the booking must queue behind the holder, then see its committed row
@@ -277,11 +427,9 @@ class ConcurrentBookingIT {
 				assertThat(awaitBlockedBy(holderPid, response)).as("booking waits on the dealership lock").isTrue();
 				holder.commit();
 
-				// Then — the lock made it read (t1, b1) as taken, so it got the second pair
+				// Then — the lock made it read (t1, b1) as taken, so it got the second pair (rows in id order)
 				Outcome outcome = response.get(30, TimeUnit.SECONDS);
 				assertThat(outcome.status()).as(outcome.body()).isEqualTo(201);
-				assertThat(JsonPath.<Number>read(outcome.body(), "$.technician.id").longValue()).isEqualTo(technician2);
-				assertThat(JsonPath.<Number>read(outcome.body(), "$.serviceBay.id").longValue()).isEqualTo(bay2);
 				assertThat(confirmedRows(dealership)).containsExactly(
 						Map.of("technician_id", technician1, "service_bay_id", bay1),
 						Map.of("technician_id", technician2, "service_bay_id", bay2));
@@ -302,7 +450,7 @@ class ConcurrentBookingIT {
 		try (Connection holder = dataSource.getConnection()) {
 			holder.setAutoCommit(false);
 			try {
-				int holderPid = lockRow(holder, "vehicle", booking.vehicle());
+				int holderPid = lockRow(holder, "vehicle", vehicleId(booking.plate()));
 
 				// When
 				CompletableFuture<Outcome> response = sendAsync(booking);
@@ -313,7 +461,7 @@ class ConcurrentBookingIT {
 				holder.commit();
 				Outcome outcome = response.get(30, TimeUnit.SECONDS);
 				assertThat(outcome.status()).as(outcome.body()).isEqualTo(201);
-				assertThat(JsonPath.<Number>read(outcome.body(), "$.vehicle.id").longValue()).isEqualTo(booking.vehicle());
+				assertThat(JsonPath.<String>read(outcome.body(), "$.vehicle.registration")).isEqualTo(booking.plate());
 			}
 			finally {
 				holder.rollback();
@@ -323,11 +471,15 @@ class ConcurrentBookingIT {
 
 	// ── race harness ───────────────────────────────────────────────────────
 
-	/** One OIL_CHANGE starting at {@code start} (UTC) on {@link #DAY}, sent by one thread. */
-	private record Booking(long dealership, long customer, long vehicle, LocalTime start) {
+	/** One OIL_CHANGE starting at {@code start} (UTC) on {@link #DAY} for a guest's phone and plate, sent by one thread. */
+	private record Booking(long dealership, String phone, String plate, LocalTime start, String vin) {
 
-		Booking(long dealership, long customer, long vehicle) {
-			this(dealership, customer, vehicle, NINE);
+		Booking(long dealership, String phone, String plate, LocalTime start) {
+			this(dealership, phone, plate, start, null);
+		}
+
+		Booking(long dealership, String phone, String plate) {
+			this(dealership, phone, plate, NINE);
 		}
 
 	}
@@ -370,10 +522,9 @@ class ConcurrentBookingIT {
 	}
 
 	private CompletableFuture<Outcome> sendAsync(Booking booking) {
-		String json = """
-				{"dealershipId": %d, "customerId": %d, "vehicleId": %d, "serviceTypeId": %d, "startTime": "%s"}
-				""".formatted(booking.dealership(), booking.customer(), booking.vehicle(), oilChange,
-				startTime(booking));
+		String json = Guest.newGuest("IT API Race Guest", booking.phone(), booking.plate())
+			.withVin(booking.vin())
+			.json(booking.dealership(), oilChange, startTime(booking));
 		HttpRequest request = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/api/v1/appointments"))
 			.timeout(Duration.ofSeconds(60))
 			.header("Content-Type", "application/json")
@@ -391,6 +542,12 @@ class ConcurrentBookingIT {
 	private static String noCapacityDetail(Booking booking) {
 		return NO_CAPACITY_DETAIL.formatted(booking.start(), booking.start().plusMinutes(OIL_CHANGE_MINUTES),
 				booking.dealership());
+	}
+
+	/** The VEHICLE_ALREADY_BOOKED detail, naming the booking's plate as normalised. */
+	private static String alreadyBookedDetail(Booking booking) {
+		return "Vehicle %s already has a confirmed appointment overlapping the requested time"
+			.formatted(booking.plate().toUpperCase().replaceAll("[ -]", ""));
 	}
 
 	/** Takes the row lock in {@code holder}'s open transaction and returns its backend pid. */
@@ -428,7 +585,13 @@ class ConcurrentBookingIT {
 
 	/** Every 409 carries {@code code} and the detail expected for the booking that received it. */
 	private static void assertConflicts(List<Outcome> outcomes, String code, Function<Booking, String> detail) {
-		assertThat(outcomes).filteredOn(outcome -> outcome.status() == 409).allSatisfy(outcome -> {
+		assertRejections(outcomes, 409, code, detail);
+	}
+
+	/** Every response with {@code status} carries {@code code} and the detail expected for its booking. */
+	private static void assertRejections(List<Outcome> outcomes, int status, String code,
+			Function<Booking, String> detail) {
+		assertThat(outcomes).filteredOn(outcome -> outcome.status() == status).allSatisfy(outcome -> {
 			assertThat(JsonPath.<String>read(outcome.body(), "$.code")).as(outcome.body()).isEqualTo(code);
 			assertThat(JsonPath.<String>read(outcome.body(), "$.detail")).isEqualTo(detail.apply(outcome.booking()));
 		});
@@ -441,25 +604,29 @@ class ConcurrentBookingIT {
 		return newCustomerBooking(dealership, n, NINE);
 	}
 
+	/** The guest already exists (JDBC), and the request sends the stored E.164 phone and normalised plate. */
 	private Booking newCustomerBooking(long dealership, int n, LocalTime start) {
-		long customer = fixtureCustomer(n);
-		return new Booking(dealership, customer, fixtureVehicle(customer, n), start);
+		String phone = "+44740010%04d".formatted(n);
+		String plate = "ITRACE%02d".formatted(n);
+		long customer = id("INSERT INTO customer (name, phone, email) VALUES (?, ?, ?) RETURNING id",
+				"IT API Customer " + n, phone, "it-api-race-" + n + "@example.com");
+		jdbc.update("INSERT INTO vehicle (customer_id, registration, make, model) VALUES (?, ?, 'IT API', 'Race')",
+				customer, plate);
+		return new Booking(dealership, phone, plate, start);
 	}
 
 	private void deleteAppointmentsAndFixtures() {
-		jdbc.update("DELETE FROM appointment");
+		Guest.deleteBookingsAndGuests(jdbc);
 		jdbc.update("DELETE FROM technician_skill WHERE technician_id IN (SELECT id FROM technician WHERE name LIKE 'IT API %')");
 		jdbc.update("DELETE FROM technician WHERE name LIKE 'IT API %'");
 		jdbc.update("DELETE FROM service_bay WHERE name LIKE 'IT API %'");
 		jdbc.update("DELETE FROM dealership WHERE name LIKE 'IT API %'");
-		jdbc.update("DELETE FROM vehicle WHERE customer_id IN (SELECT id FROM customer WHERE name LIKE 'IT API %')");
-		jdbc.update("DELETE FROM customer WHERE name LIKE 'IT API %'");
 	}
 
 	/** Europe/London, open 08:00-18:00 like the London seed. */
 	private long fixtureDealership(String name) {
-		return id("INSERT INTO dealership (name, time_zone, opens_at, closes_at) "
-				+ "VALUES (?, 'Europe/London', '08:00', '18:00') RETURNING id", name);
+		return id("INSERT INTO dealership (name, time_zone, country_code, opens_at, closes_at) "
+				+ "VALUES (?, 'Europe/London', 'GB', '08:00', '18:00') RETURNING id", name);
 	}
 
 	private long fixtureBay(long dealership, String name) {
@@ -476,14 +643,12 @@ class ConcurrentBookingIT {
 		return technician;
 	}
 
-	private long fixtureCustomer(int n) {
-		return id("INSERT INTO customer (name, email) VALUES (?, ?) RETURNING id", "IT API Customer " + n,
-				"it-api-race-" + n + "@example.com");
+	private long customerId(String phone) {
+		return id("SELECT id FROM customer WHERE phone = ?", phone);
 	}
 
-	private long fixtureVehicle(long customer, int n) {
-		return id("INSERT INTO vehicle (customer_id, vin, make, model) VALUES (?, ?, 'IT API', 'Race') RETURNING id",
-				customer, "ITAPI%012d".formatted(n));
+	private long vehicleId(String registration) {
+		return id("SELECT id FROM vehicle WHERE registration = ?", registration);
 	}
 
 	private List<Map<String, Object>> confirmedRows(long dealership) {

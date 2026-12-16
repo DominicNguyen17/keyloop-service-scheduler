@@ -49,7 +49,7 @@
   .lane .who small { display: block; color: var(--muted); font-size: 11px; }
   .lane.inactive .who { color: var(--muted); text-decoration: line-through; }
   .track { position: relative; height: 30px; background: repeating-linear-gradient(90deg, transparent 0 calc(var(--hour) - 1px), var(--line) calc(var(--hour) - 1px) var(--hour)); }
-  .block { position: absolute; top: 3px; bottom: 3px; background: var(--block); border-left: 3px solid var(--block-line); border-radius: 4px; font-size: 11px; padding: 2px 5px; overflow: hidden; white-space: nowrap; cursor: pointer; }
+  .block { position: absolute; top: 3px; bottom: 3px; background: var(--block); border-left: 3px solid var(--block-line); border-radius: 4px; font-size: 11px; padding: 2px 5px; overflow: hidden; white-space: nowrap; }
   .block.cancelled { opacity: .45; border-left-style: dashed; }
   .group { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 14px 0 2px; }
   #schedule-table { overflow-x: auto; }
@@ -80,12 +80,23 @@
         <select id="dealership" required></select>
         <div class="hint" id="dealership-hint"></div>
 
-        <label for="customer">Customer</label>
-        <select id="customer" required></select>
+        <label for="name">Name</label>
+        <input id="name" autocomplete="off">
+        <div class="row">
+          <div><label for="phone">Phone</label><input id="phone" autocomplete="off"></div>
+          <div><label for="email">Email (optional)</label><input id="email" autocomplete="off"></div>
+        </div>
+        <div class="hint">National numbers are read in the dealership's country. Demo: John Carter 07400 123456 (LD19KXP, LD21JGX), Maria Rossi 07400 654321 (MR68FIA), Lena Fischer +49 151 23456789 (BLF1234, BLF5678).</div>
 
-        <label for="vehicle">Vehicle</label>
-        <select id="vehicle" required></select>
-        <div class="hint">All vehicles are listed with their owner, so you can also test a vehicle the customer does not own.</div>
+        <div class="row">
+          <div><label for="registration">Plate</label><input id="registration" autocomplete="off"></div>
+          <div><label for="vin">VIN (optional)</label><input id="vin" autocomplete="off"></div>
+        </div>
+        <div class="row">
+          <div><label for="make">Make</label><input id="make" autocomplete="off"></div>
+          <div><label for="model">Model</label><input id="model" autocomplete="off"></div>
+        </div>
+        <div class="hint">Fields are sent as typed, empty ones as null, so the API's own validation answers.</div>
 
         <label for="service-type">Service type</label>
         <select id="service-type" required></select>
@@ -101,9 +112,14 @@
     </section>
 
     <section class="card">
-      <h2>Look up appointment</h2>
+      <h2>Booking confirmation</h2>
+      <div id="confirmation" class="empty">Book an appointment or look one up.</div>
+    </section>
+
+    <section class="card">
+      <h2>Manage booking</h2>
       <form id="lookup-form" class="row">
-        <div><label for="lookup-id">Appointment id</label><input id="lookup-id" required></div>
+        <div><label for="lookup-reference">Booking reference</label><input id="lookup-reference" autocomplete="off" required></div>
         <div style="flex:0"><button type="submit" class="secondary">Get</button></div>
       </form>
     </section>
@@ -132,7 +148,7 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
-const state = { dealerships: [], customers: [], serviceTypes: [], log: [] };
+const state = { dealerships: [], serviceTypes: [], log: [] };
 
 /** Builds an element; children are nodes or strings (always set as text, never parsed as HTML). */
 function el(tag, attrs = {}, ...children) {
@@ -210,6 +226,12 @@ function localToUtc(date, time, zone) {
   return new Date(utc).toISOString().replace('.000Z', 'Z');
 }
 
+/** The date of an instant in `zone`, e.g. 2099-01-05. */
+function localDate(iso, zone) {
+  const p = zoneParts(Date.parse(iso), zone);
+  return `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')}`;
+}
+
 function localMinutes(iso, zone) {
   const p = zoneParts(Date.parse(iso), zone);
   return p.hour * 60 + p.minute;
@@ -221,29 +243,17 @@ const toMinutes = (t) => { const [h, m] = t.split(':').map(Number); return h * 6
 // ---- Reference data ----
 
 async function loadReferenceData() {
-  const [d, c, s] = await Promise.all([
-    api('GET', '/api/v1/dealerships'), api('GET', '/api/v1/customers'), api('GET', '/api/v1/service-types')]);
+  const [d, s] = await Promise.all([api('GET', '/api/v1/dealerships'), api('GET', '/api/v1/service-types')]);
   state.dealerships = Array.isArray(d.data) ? d.data : [];
-  state.customers = Array.isArray(c.data) ? c.data : [];
   state.serviceTypes = Array.isArray(s.data) ? s.data : [];
 
   $('dealership').replaceChildren(...state.dealerships.map((x) => el('option', { value: x.id }, `${x.name} (#${x.id})`)));
-  $('customer').replaceChildren(...state.customers.map((x) => el('option', { value: x.id }, `${x.name} (#${x.id})`)));
-  $('vehicle').replaceChildren(...state.customers.map((cust) => el('optgroup', { label: `Owner: ${cust.name}` },
-    cust.vehicles.map((v) => el('option', { value: v.id }, `${v.make} ${v.model} · ${v.vin} (#${v.id})`)))));
   $('service-type').replaceChildren(...state.serviceTypes.map((x) =>
     el('option', { value: x.id }, `${x.name} · ${x.durationMinutes} min (#${x.id})`)));
-  syncVehicleToCustomer();
   updateHints();
 }
 
 const currentDealership = () => state.dealerships.find((x) => String(x.id) === $('dealership').value);
-
-/** Preselects the customer's first vehicle; any vehicle can still be chosen. */
-function syncVehicleToCustomer() {
-  const customer = state.customers.find((x) => String(x.id) === $('customer').value);
-  if (customer && customer.vehicles.length) $('vehicle').value = customer.vehicles[0].id;
-}
 
 function updateHints() {
   const d = currentDealership();
@@ -262,28 +272,58 @@ $('book-form').addEventListener('submit', async (event) => {
   $('book-btn').disabled = true;
   const result = await api('POST', '/api/v1/appointments', {
     dealershipId: Number($('dealership').value),
-    customerId: Number($('customer').value),
-    vehicleId: Number($('vehicle').value),
     serviceTypeId: Number($('service-type').value),
     startTime: localToUtc($('date').value, $('time').value, d.timeZone),
+    customer: { name: field('name'), phone: field('phone'), email: field('email') },
+    vehicle: { registration: field('registration'), make: field('make'), model: field('model'), vin: field('vin') },
   });
   $('book-btn').disabled = false;
-  if (result.status === 201) loadSchedule(false);
+  showConfirmation(result);
+  if (result.status === 201) {
+    $('lookup-reference').value = result.data.bookingReference;
+    loadSchedule();
+  }
 });
 
-$('lookup-form').addEventListener('submit', (event) => {
+$('lookup-form').addEventListener('submit', async (event) => {
   event.preventDefault();
-  api('GET', '/api/v1/appointments/' + encodeURIComponent($('lookup-id').value.trim()));
+  showConfirmation(await api('GET', '/api/v1/appointments/' + encodeURIComponent($('lookup-reference').value.trim())));
 });
+
+/** The input's text as typed, or null when empty. */
+const field = (id) => $(id).value === '' ? null : $(id).value;
+
+/** Shows a confirmation (200/201) field by field, or the API's error detail unchanged. */
+function showConfirmation(result) {
+  const c = result.data;
+  if (result.status !== 200 && result.status !== 201) {
+    $('confirmation').replaceChildren(el('span', { class: 'status s' + String(result.status)[0] },
+      `${result.status || 'ERR'} ${c && c.code ? c.code : ''}`), el('div', {}, c && c.detail ? c.detail : JSON.stringify(c)));
+    return;
+  }
+  const zone = c.dealership.timeZone;
+  const local = (iso) => hhmm(localMinutes(iso, zone));
+  const rows = [
+    ['Booking reference', c.bookingReference],
+    ['Status', c.status],
+    ['Dealership', c.dealership.name],
+    ['Vehicle', `${c.vehicle.registration} · ${c.vehicle.make} ${c.vehicle.model}`],
+    ['Service', `${c.serviceType.name} · ${c.serviceType.durationMinutes} min`],
+    ['Time', `${localDate(c.startTime, zone)} ${local(c.startTime)}–${local(c.endTime)} (${zone})`],
+  ];
+  $('confirmation').replaceChildren(el('table', {}, el('tbody', {},
+    rows.map(([k, v]) => el('tr', {}, el('th', {}, k), el('td', {}, el(k === 'Booking reference' ? 'code' : 'span', {}, v)))))),
+    el('div', { class: 'hint' }, 'Keep the booking reference: it is shown only once and cannot be recovered.'));
+}
 
 // ---- Day schedule: one lane per technician and per bay, blocks = appointments ----
 
-async function loadSchedule(showInPanel = true) {
+async function loadSchedule() {
   const d = currentDealership();
   const date = $('date').value;
   if (!d || !date) return;
   const url = `/api/v1/appointments?dealershipId=${d.id}&date=${date}`;
-  const result = showInPanel ? await api('GET', url) : await api('GET', url);
+  const result = await api('GET', url);
   const appointments = Array.isArray(result.data) ? result.data : [];
   renderSchedule(d, date, appointments);
 }
@@ -304,12 +344,11 @@ function renderSchedule(d, date, appointments) {
     const track = el('div', { class: 'track', style: `--hour:${hourWidth}` });
     for (const a of appointments.filter(matches)) {
       const s = localMinutes(a.startTime, d.timeZone), e = localMinutes(a.endTime, d.timeZone);
-      const text = `#${a.id} ${a.serviceType.code} ${hhmm(s)}–${hhmm(e)}`;
+      const text = `${a.serviceType.code} ${hhmm(s)}–${hhmm(e)}`;
       track.append(el('div', {
         class: 'block' + (a.status === 'CANCELLED' ? ' cancelled' : ''),
         style: `left:${pct(s)}%;width:${Math.max(pct(e) - pct(s), 0.5)}%`,
-        title: `${text}\n${a.status}\nVehicle ${a.vehicle.vin}\n${a.technician.name} · ${a.serviceBay.name}`,
-        onclick: () => api('GET', '/api/v1/appointments/' + a.id),
+        title: `${text}\n${a.status}\n${a.technician.name} · ${a.serviceBay.name}`,
       }, text));
     }
     return el('div', { class: 'lane' + (inactive ? ' inactive' : '') },
@@ -326,14 +365,12 @@ function renderSchedule(d, date, appointments) {
   $('schedule-table').replaceChildren(appointments.length === 0
     ? el('div', { class: 'empty' }, 'No appointments on this day.')
     : el('table', {},
-      el('thead', {}, el('tr', {}, ['Id', 'Local time', 'Service', 'Technician', 'Bay', 'Vehicle', 'Status'].map((h) => el('th', {}, h)))),
+      el('thead', {}, el('tr', {}, ['Local time', 'Service', 'Technician', 'Bay', 'Status'].map((h) => el('th', {}, h)))),
       el('tbody', {}, appointments.map((a) => el('tr', {},
-        el('td', {}, '#' + a.id),
         el('td', {}, `${hhmm(localMinutes(a.startTime, d.timeZone))}–${hhmm(localMinutes(a.endTime, d.timeZone))}`),
         el('td', {}, a.serviceType.name),
         el('td', {}, a.technician.name),
         el('td', {}, a.serviceBay.name),
-        el('td', {}, a.vehicle.vin),
         el('td', {}, a.status))))));
 }
 
@@ -341,14 +378,13 @@ function renderSchedule(d, date, appointments) {
 
 ['dealership', 'date'].forEach((id) => $(id).addEventListener('change', () => { updateHints(); loadSchedule(); }));
 $('time').addEventListener('input', updateHints);
-$('customer').addEventListener('change', syncVehicleToCustomer);
 $('refresh-btn').addEventListener('click', () => loadSchedule());
 
 (async () => {
   const tomorrow = new Date(Date.now() + 86400000);
   $('date').value = tomorrow.toISOString().slice(0, 10);
   await loadReferenceData();
-  await loadSchedule(false);
+  await loadSchedule();
 })();
 </script>
 </body>

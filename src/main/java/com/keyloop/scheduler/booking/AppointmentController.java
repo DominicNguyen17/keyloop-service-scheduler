@@ -26,27 +26,28 @@ class AppointmentController {
 	private final BookingService bookingService;
 
 	@PostMapping
-	ResponseEntity<AppointmentResponse> book(@Valid @RequestBody BookAppointmentRequest request) {
-		AppointmentResponse appointment = bookingService.book(request);
+	ResponseEntity<BookingConfirmation> book(@Valid @RequestBody BookAppointmentRequest request) {
+		BookingConfirmation confirmation = bookingService.book(request);
 		URI location = ServletUriComponentsBuilder.fromCurrentRequest()
-			.path("/{id}")
-			.buildAndExpand(appointment.id())
+			.path("/{reference}")
+			.buildAndExpand(confirmation.bookingReference())
 			.toUri();
-		return ResponseEntity.created(location).body(appointment);
+		return ResponseEntity.created(location).body(confirmation);
 	}
 
 	/** Optional to Spring so that bean validation reports every missing parameter at once, not just the first. */
 	@GetMapping
-	List<AppointmentResponse> list(
+	List<DayViewAppointment> list(
 			@RequestParam(required = false) @NotNull(message = "is required") Long dealershipId,
 			@RequestParam(required = false) @NotNull(message = "is required")
 			@DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate date) {
 		return bookingService.list(dealershipId, date);
 	}
 
-	@GetMapping("/{id}")
-	AppointmentResponse get(@PathVariable long id) {
-		return bookingService.get(id);
+	/** Any text is accepted and looked up by its hash; sequential ids are never a public identifier. */
+	@GetMapping("/{reference}")
+	BookingConfirmation get(@PathVariable String reference) {
+		return bookingService.get(reference);
 	}
 
 }

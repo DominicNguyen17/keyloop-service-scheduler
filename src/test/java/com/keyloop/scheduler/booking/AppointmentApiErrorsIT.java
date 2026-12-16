@@ -1,6 +1,7 @@
 package com.keyloop.scheduler.booking;
 
 import java.util.Arrays;
+import java.util.Map;
 
 import com.keyloop.scheduler.TestcontainersConfiguration;
 import org.junit.jupiter.api.AfterEach;
@@ -34,12 +35,12 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 /**
  * Request-shape and framework errors of the appointments API: missing fields, bodies that are not
- * JSON, fields of the wrong type or format, bad path variables, unknown routes, wrong methods and media
- * types. Each must still be a {@code application/problem+json} with a {@code code} and an exact detail
- * (CLAUDE.md rule 6), and must not write an appointment row.
+ * JSON, fields of the wrong type or format, unknown routes, wrong methods and media types. Each must still be
+ * a {@code application/problem+json} with a {@code code} and an exact detail (CLAUDE.md rule 6), and must not
+ * write an appointment row. Errors in the guest's customer and vehicle details live in {@link GuestBookingApiIT}.
  * <p>
- * Not {@code @Transactional}, for the same reason as {@link AppointmentApiIT}; appointments are deleted
- * around every test.
+ * Not {@code @Transactional}, for the same reason as {@link AppointmentApiIT}; appointments and non-demo customers
+ * and vehicles are deleted around every test.
  */
 @SpringBootTest
 @AutoConfigureMockMvc
@@ -58,24 +59,20 @@ class AppointmentApiErrorsIT {
 
 	// seed ids, looked up by natural key, so only the field under test is wrong
 	long london;
-	long john;
-	long focus;
 	long oilChange;
 
 	long appointmentsBeforeRequest;
 
 	@BeforeEach
 	void setUp() {
-		jdbc.update("DELETE FROM appointment");
+		Guest.deleteBookingsAndGuests(jdbc);
 		london = id("SELECT id FROM dealership WHERE name = 'Keyloop London'");
-		john = id("SELECT id FROM customer WHERE email = 'john.carter@example.com'");
-		focus = id("SELECT id FROM vehicle WHERE vin = 'WF0XXXGCDX1234567'");
 		oilChange = id("SELECT id FROM service_type WHERE code = 'OIL_CHANGE'");
 	}
 
 	@AfterEach
 	void tearDown() {
-		jdbc.update("DELETE FROM appointment");
+		Guest.deleteBookingsAndGuests(jdbc);
 	}
 
 	// ── 400: missing fields ────────────────────────────────────────────────
@@ -83,7 +80,7 @@ class AppointmentApiErrorsIT {
 	@Test
 	void shouldReturn400WhenStartTimeIsMissing() throws Exception {
 		// Given
-		String body = body(london, john, focus, oilChange, null);
+		String body = body(london, oilChange, null);
 
 		// When
 		ResultActions result = post(body);
@@ -94,9 +91,12 @@ class AppointmentApiErrorsIT {
 
 	@Test
 	void shouldReturn400ListingEveryInvalidFieldWhenSeveralAreMissing() throws Exception {
-		// Given — dealershipId omitted, serviceTypeId explicitly null, startTime omitted
-		String body = """
-				{"customerId": %d, "vehicleId": %d, "serviceTypeId": null}""".formatted(john, focus);
+		// Given — dealershipId omitted, serviceTypeId explicitly null, startTime omitted; customer and vehicle valid
+		Map<String, Object> request = Guest.JOHN_FOCUS.request(london, oilChange, null);
+		request.remove("dealershipId");
+		request.put("serviceTypeId", null);
+		request.remove("startTime");
+		String body = Guest.toJson(request);
 
 		// When
 		ResultActions result = post(body);
@@ -114,7 +114,7 @@ class AppointmentApiErrorsIT {
 
 	@ParameterizedTest(name = "{0}")
 	@CsvSource(delimiter = '|', quoteCharacter = '\'', textBlock = """
-			broken JSON | '{"dealershipId": 1, "customerId": '
+			broken JSON | '{"dealershipId": 1, "customer": {"name": '
 			empty body  | ''
 			""")
 	void shouldReturn400WhenBodyIsMalformed(String scenario, String body) throws Exception {
@@ -136,7 +136,7 @@ class AppointmentApiErrorsIT {
 	})
 	void shouldReturn400WhenStartTimeIsNotAnIsoTimestampWithOffset(String startTime) throws Exception {
 		// Given
-		String body = body(london, john, focus, oilChange, startTime);
+		String body = body(london, oilChange, startTime);
 
 		// When
 		ResultActions result = post(body);
@@ -148,10 +148,9 @@ class AppointmentApiErrorsIT {
 	@ParameterizedTest(name = "dealershipId {0}")
 	@ValueSource(strings = { "\"abc\"", "1.9" })
 	void shouldReturn400WhenIdIsNotAWholeNumber(String dealershipId) throws Exception {
-		// Given
-		String body = """
-				{"dealershipId": %s, "customerId": %d, "vehicleId": %d, "serviceTypeId": %d,
-				 "startTime": "2099-01-05T09:00:00Z"}""".formatted(dealershipId, john, focus, oilChange);
+		// Given — the rest of the request is valid
+		String body = Guest.JOHN_FOCUS.json(london, oilChange, "2099-01-05T09:00:00Z")
+			.replace("\"dealershipId\":" + london, "\"dealershipId\":" + dealershipId);
 
 		// When
 		ResultActions result = post(body);
@@ -164,7 +163,7 @@ class AppointmentApiErrorsIT {
 	@ValueSource(strings = { "2099-01-05T09:00:30Z", "2099-01-05T09:00:00.123Z" })
 	void shouldReturn400WhenStartTimeIsNotOnAWholeMinute(String startTime) throws Exception {
 		// Given — otherwise bookable: London is open and Alice is free
-		String body = body(london, john, focus, oilChange, "\"" + startTime + "\"");
+		String body = body(london, oilChange, "\"" + startTime + "\"");
 
 		// When
 		ResultActions result = post(body);
@@ -174,16 +173,7 @@ class AppointmentApiErrorsIT {
 	}
 
 	// ── framework errors ───────────────────────────────────────────────────
-
-	@ParameterizedTest(name = "id {0}")
-	@ValueSource(strings = { "abc", "99999999999999999999" })
-	void shouldReturn400WhenAppointmentIdIsNotAWholeNumber(String id) throws Exception {
-		// When
-		ResultActions result = perform(get(APPOINTMENTS + "/" + id));
-
-		// Then
-		result.andExpectAll(invalidField("id", WHOLE_NUMBER));
-	}
+	// GET /appointments/{reference} takes any text, so a non-numeric path gives 404, not 400: see GuestBookingApiIT.
 
 	@Test
 	void shouldReturn404WhenRouteDoesNotExist() throws Exception {
@@ -207,7 +197,7 @@ class AppointmentApiErrorsIT {
 	@Test
 	void shouldReturn415WhenContentTypeIsNotJson() throws Exception {
 		// Given — a valid body, sent as text/plain
-		String body = body(london, john, focus, oilChange, "\"2099-01-05T09:00:00Z\"");
+		String body = body(london, oilChange, "\"2099-01-05T09:00:00Z\"");
 
 		// When
 		ResultActions result = perform(MockMvcRequestBuilders.post(APPOINTMENTS)
@@ -221,12 +211,15 @@ class AppointmentApiErrorsIT {
 
 	// ── helpers ────────────────────────────────────────────────────────────
 
-	/** {@code startTime} is raw JSON (quoted string, number, ...) or {@code null} to omit the field. */
-	private static String body(long dealership, long customer, long vehicle, long serviceType, String startTime) {
-		return """
-				{"dealershipId": %d, "customerId": %d, "vehicleId": %d, "serviceTypeId": %d%s}"""
-			.formatted(dealership, customer, vehicle, serviceType,
-					startTime == null ? "" : ", \"startTime\": " + startTime);
+	/**
+	 * John and his Focus, otherwise valid. {@code startTime} is raw JSON (quoted string, number, ...) or {@code null}
+	 * to omit the field.
+	 */
+	private static String body(long dealership, long serviceType, String startTime) {
+		Map<String, Object> request = Guest.JOHN_FOCUS.request(dealership, serviceType, null);
+		request.remove("startTime");
+		String json = Guest.toJson(request);
+		return startTime == null ? json : json.substring(0, json.length() - 1) + ", \"startTime\": " + startTime + "}";
 	}
 
 	private ResultActions post(String body) throws Exception {

@@ -35,13 +35,14 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
- * {@code GET /api/v1/appointments?dealershipId=&date=}: every appointment of a dealership (CONFIRMED and
- * CANCELLED) whose start falls on a LOCAL date in the dealership's zone, as the same items
- * {@code GET /appointments/{id}} returns, sorted by start time then id.
+ * {@code GET /api/v1/appointments?dealershipId=&date=}: the dealership's day view for the frontend test harness.
+ * Every appointment of a dealership (CONFIRMED and CANCELLED) whose start falls on a LOCAL date in the
+ * dealership's zone, sorted by start time then id. Since guest booking an item carries only status, service type,
+ * technician, bay and times: no appointment id, no customer or vehicle data, no booking reference.
  * <p>
- * Not {@code @Transactional}, for the same reason as {@link AppointmentApiIT}; appointments are deleted
- * around every test. Rows outside opening hours or CANCELLED from the start are inserted with plain JDBC.
- * 2099-01-05 is a Monday in GMT/CET; 2099-07-05 is a Sunday in BST/CEST.
+ * Not {@code @Transactional}, for the same reason as {@link AppointmentApiIT}; appointments and non-demo customers
+ * and vehicles are deleted around every test. Rows outside opening hours or CANCELLED from the start are inserted
+ * with plain JDBC. 2099-01-05 is a Monday in GMT/CET; 2099-07-05 is a Sunday in BST/CEST.
  */
 @SpringBootTest
 @AutoConfigureMockMvc
@@ -52,6 +53,15 @@ class AppointmentListApiIT {
 	private static final String DAY = "2099-01-05";
 	private static final String NEXT_DAY = "2099-01-06";
 	private static final long UNKNOWN_ID = 999_999;
+
+	/** One day-view item, in field order: status, service type, technician, bay, start, end. */
+	private static final String ITEM = """
+			{"status": "%s",
+			 "serviceType": {"id": %d, "code": "%s", "name": "%s", "durationMinutes": %d},
+			 "technician":  {"id": %d, "name": "%s"},
+			 "serviceBay":  {"id": %d, "name": "%s"},
+			 "startTime": "%s",
+			 "endTime":   "%s"}""";
 
 	@Autowired
 	MockMvc mvc;
@@ -66,37 +76,37 @@ class AppointmentListApiIT {
 	long brakeService;
 	long fullService;
 	long john;
-	long maria;
 	long lena;
-	long focus; // John's
-	long fiat; // Maria's
-	long golf; // Lena's
+	long focus; // John's LD19KXP
+	long golf; // Lena's BLF1234
 	long alice; // London
 	long bob; // London
+	long londonBay1;
+	long londonBay2;
 
 	long appointmentsBeforeRequest;
 
 	@BeforeEach
 	void setUp() {
-		jdbc.update("DELETE FROM appointment");
+		Guest.deleteBookingsAndGuests(jdbc);
 		london = id("SELECT id FROM dealership WHERE name = ?", "Keyloop London");
 		berlin = id("SELECT id FROM dealership WHERE name = ?", "Keyloop Berlin");
 		oilChange = id("SELECT id FROM service_type WHERE code = ?", "OIL_CHANGE");
 		brakeService = id("SELECT id FROM service_type WHERE code = ?", "BRAKE_SERVICE");
 		fullService = id("SELECT id FROM service_type WHERE code = ?", "FULL_SERVICE");
-		john = id("SELECT id FROM customer WHERE email = ?", "john.carter@example.com");
-		maria = id("SELECT id FROM customer WHERE email = ?", "maria.rossi@example.com");
-		lena = id("SELECT id FROM customer WHERE email = ?", "lena.fischer@example.com");
-		focus = id("SELECT id FROM vehicle WHERE vin = ?", "WF0XXXGCDX1234567");
-		fiat = id("SELECT id FROM vehicle WHERE vin = ?", "ZFA31200000123456");
-		golf = id("SELECT id FROM vehicle WHERE vin = ?", "WVWZZZ1KZ8W123456");
+		john = id("SELECT id FROM customer WHERE phone = ?", "+447400123456");
+		lena = id("SELECT id FROM customer WHERE phone = ?", "+4915123456789");
+		focus = id("SELECT id FROM vehicle WHERE registration = ?", "LD19KXP");
+		golf = id("SELECT id FROM vehicle WHERE registration = ?", "BLF1234");
 		alice = technician("Alice Smith");
 		bob = technician("Bob Jones");
+		londonBay1 = bay(london, "Bay 1");
+		londonBay2 = bay(london, "Bay 2");
 	}
 
 	@AfterEach
 	void tearDown() {
-		jdbc.update("DELETE FROM appointment");
+		Guest.deleteBookingsAndGuests(jdbc);
 	}
 
 	// ── happy path ─────────────────────────────────────────────────────────
@@ -104,53 +114,55 @@ class AppointmentListApiIT {
 	@Test
 	void shouldListOnlyThatDealershipsAppointmentsOnTheDateSortedByStart() throws Exception {
 		// Given — booked out of start order; a London booking the next day and a Berlin one the same day must not show
-		String late = bodyOf(bookCreated(london, maria, fiat, oilChange, DAY + "T11:00:00Z"));
-		String early = bodyOf(bookCreated(london, john, focus, brakeService, DAY + "T09:00:00Z"));
-		bookCreated(london, lena, golf, oilChange, NEXT_DAY + "T09:00:00Z");
-		bookCreated(berlin, lena, golf, oilChange, DAY + "T09:00:00Z");
+		bookCreated(london, Guest.MARIA_FIAT, oilChange, DAY + "T11:00:00Z"); // Alice, Bay 1
+		bookCreated(london, Guest.JOHN_FOCUS, brakeService, DAY + "T09:00:00Z"); // Bob, Bay 1
+		bookCreated(london, Guest.LENA_GOLF, oilChange, NEXT_DAY + "T09:00:00Z");
+		bookCreated(berlin, Guest.LENA_GOLF, oilChange, DAY + "T09:00:00Z");
 
 		// When
 		ResultActions result = list(london, DAY);
 
-		// Then — exactly the items GET /appointments/{id} returns, earliest start first
+		// Then — exactly these fields, earliest start first; STRICT, so any id, customer or vehicle field fails
 		result.andExpect(status().isOk())
 			.andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
-			.andExpect(content().json("[" + early + ", " + late + "]", JsonCompareMode.STRICT));
+			.andExpect(content().json("[" + item("CONFIRMED", brakeService, "BRAKE_SERVICE", "Brake service", 90,
+					bob, "Bob Jones", londonBay1, "Bay 1", DAY + "T09:00:00Z", DAY + "T10:30:00Z") + ", "
+					+ item("CONFIRMED", oilChange, "OIL_CHANGE", "Oil change", 30, alice, "Alice Smith", londonBay1,
+							"Bay 1", DAY + "T11:00:00Z", DAY + "T11:30:00Z") + "]", JsonCompareMode.STRICT));
 	}
 
 	@Test
 	void shouldIncludeCancelledAppointmentsWithTheirStatus() throws Exception {
 		// Given — a CANCELLED FULL_SERVICE 09:00-11:00 and a CONFIRMED booking at 10:00 on the freed resources
-		long cancelled = insertAppointment(london, john, focus, fullService, alice, bay(london, "Bay 1"),
-				DAY + "T09:00:00Z", DAY + "T11:00:00Z", "CANCELLED");
-		String confirmed = bodyOf(bookCreated(london, maria, fiat, oilChange, DAY + "T10:00:00Z"));
-		String cancelledBody = bodyOf(perform(get(APPOINTMENTS + "/" + cancelled)).andExpect(status().isOk()));
+		insertAppointment(london, john, focus, fullService, alice, londonBay1, DAY + "T09:00:00Z", DAY + "T11:00:00Z",
+				"CANCELLED");
+		bookCreated(london, Guest.MARIA_FIAT, oilChange, DAY + "T10:00:00Z");
 
 		// When
 		ResultActions result = list(london, DAY);
 
 		// Then
 		result.andExpect(status().isOk())
-			.andExpect(jsonPath("$[0].id").value(cancelled))
-			.andExpect(jsonPath("$[0].status").value("CANCELLED"))
-			.andExpect(jsonPath("$[1].status").value("CONFIRMED"))
-			.andExpect(content().json("[" + cancelledBody + ", " + confirmed + "]", JsonCompareMode.STRICT));
+			.andExpect(content().json("[" + item("CANCELLED", fullService, "FULL_SERVICE", "Full service", 120,
+					alice, "Alice Smith", londonBay1, "Bay 1", DAY + "T09:00:00Z", DAY + "T11:00:00Z") + ", "
+					+ item("CONFIRMED", oilChange, "OIL_CHANGE", "Oil change", 30, alice, "Alice Smith", londonBay1,
+							"Bay 1", DAY + "T10:00:00Z", DAY + "T10:30:00Z") + "]", JsonCompareMode.STRICT));
 	}
 
 	@Test
 	void shouldSortAppointmentsWithTheSameStartById() throws Exception {
 		// Given — same start; the first row has the higher technician and bay ids, so only id order puts it first
-		long first = insertAppointment(london, maria, fiat, oilChange, bob, bay(london, "Bay 2"),
-				DAY + "T09:00:00Z", DAY + "T09:30:00Z", "CONFIRMED");
-		long second = insertAppointment(london, john, focus, oilChange, alice, bay(london, "Bay 1"),
-				DAY + "T09:00:00Z", DAY + "T09:30:00Z", "CONFIRMED");
+		insertAppointment(london, lena, golf, oilChange, bob, londonBay2, DAY + "T09:00:00Z", DAY + "T09:30:00Z",
+				"CONFIRMED");
+		insertAppointment(london, john, focus, oilChange, alice, londonBay1, DAY + "T09:00:00Z", DAY + "T09:30:00Z",
+				"CONFIRMED");
 
 		// When
 		ResultActions result = list(london, DAY);
 
-		// Then
+		// Then — the items have no id, so the order shows in the technicians
 		result.andExpect(status().isOk());
-		assertThat(ids(result)).containsExactly(first, second);
+		assertThat(technicianIds(result)).containsExactly(bob, alice);
 	}
 
 	@ParameterizedTest(name = "{0}")
@@ -165,9 +177,10 @@ class AppointmentListApiIT {
 			String start, String listedOn, String notListedOn) throws Exception {
 		// Given — outside opening hours, so inserted with plain JDBC; 30 minutes long
 		long dealership = id("SELECT id FROM dealership WHERE name = ?", dealershipName);
+		long technician = technician(technicianName);
 		String end = Instant.parse(start).plus(Duration.ofMinutes(30)).toString();
-		long appointment = insertAppointment(dealership, lena, golf, oilChange, technician(technicianName),
-				bay(dealership, "Bay 1"), start, end, "CONFIRMED");
+		insertAppointment(dealership, lena, golf, oilChange, technician, bay(dealership, "Bay 1"), start, end,
+				"CONFIRMED");
 
 		// When
 		ResultActions onLocalDate = list(dealership, listedOn);
@@ -175,8 +188,9 @@ class AppointmentListApiIT {
 
 		// Then
 		onLocalDate.andExpect(status().isOk())
+			.andExpect(jsonPath("$.length()").value(1))
 			.andExpect(jsonPath("$[0].startTime").value(start));
-		assertThat(ids(onLocalDate)).containsExactly(appointment);
+		assertThat(technicianIds(onLocalDate)).containsExactly(technician);
 		onUtcNeighbour.andExpect(status().isOk())
 			.andExpect(content().json("[]", JsonCompareMode.STRICT));
 	}
@@ -184,7 +198,7 @@ class AppointmentListApiIT {
 	@Test
 	void shouldReturnEmptyArrayWhenDayHasNoAppointments() throws Exception {
 		// Given — only the next day is booked
-		bookCreated(london, john, focus, oilChange, NEXT_DAY + "T09:00:00Z");
+		bookCreated(london, Guest.JOHN_FOCUS, oilChange, NEXT_DAY + "T09:00:00Z");
 
 		// When
 		ResultActions result = list(london, DAY);
@@ -273,14 +287,10 @@ class AppointmentListApiIT {
 		return perform(request);
 	}
 
-	private ResultActions bookCreated(long dealership, long customer, long vehicle, long serviceType, String start)
-			throws Exception {
-		String body = """
-				{"dealershipId": %d, "customerId": %d, "vehicleId": %d, "serviceTypeId": %d, "startTime": "%s"}"""
-			.formatted(dealership, customer, vehicle, serviceType, start);
-		return perform(MockMvcRequestBuilders.post(APPOINTMENTS)
+	private void bookCreated(long dealership, Guest guest, long serviceType, String start) throws Exception {
+		perform(MockMvcRequestBuilders.post(APPOINTMENTS)
 			.contentType(MediaType.APPLICATION_JSON)
-			.content(body)).andExpect(status().isCreated());
+			.content(guest.json(dealership, serviceType, start))).andExpect(status().isCreated());
 	}
 
 	/** Every request goes through here, so {@link #problem} can check that a 4xx wrote no appointment row. */
@@ -289,12 +299,14 @@ class AppointmentListApiIT {
 		return mvc.perform(request);
 	}
 
-	private static String bodyOf(ResultActions result) throws Exception {
-		return result.andReturn().getResponse().getContentAsString();
+	private static String item(String status, long serviceTypeId, String code, String serviceName, int minutes,
+			long technicianId, String technicianName, long bayId, String bayName, String start, String end) {
+		return ITEM.formatted(status, serviceTypeId, code, serviceName, minutes, technicianId, technicianName, bayId,
+				bayName, start, end);
 	}
 
-	private static List<Long> ids(ResultActions result) throws Exception {
-		List<Number> ids = JsonPath.read(bodyOf(result), "$[*].id");
+	private static List<Long> technicianIds(ResultActions result) throws Exception {
+		List<Number> ids = JsonPath.read(result.andReturn().getResponse().getContentAsString(), "$[*].technician.id");
 		return ids.stream().map(Number::longValue).toList();
 	}
 
@@ -327,13 +339,14 @@ class AppointmentListApiIT {
 
 	// ── helpers: database ──────────────────────────────────────────────────
 
-	/** Plain JDBC, so the row can be CANCELLED from the start or lie outside opening hours. */
-	private long insertAppointment(long dealership, long customer, long vehicle, long serviceType, long technician,
+	/** Plain JDBC, so the row can be CANCELLED from the start or lie outside opening hours; random reference hash. */
+	private void insertAppointment(long dealership, long customer, long vehicle, long serviceType, long technician,
 			long bay, String start, String end, String status) {
-		return id("""
+		jdbc.update("""
 				INSERT INTO appointment (dealership_id, customer_id, vehicle_id, service_type_id, technician_id,
-				                         service_bay_id, start_time, end_time, status)
-				VALUES (?, ?, ?, ?, ?, ?, CAST(? AS timestamptz), CAST(? AS timestamptz), ?) RETURNING id
+				                         service_bay_id, start_time, end_time, status, booking_reference_hash)
+				VALUES (?, ?, ?, ?, ?, ?, CAST(? AS timestamptz), CAST(? AS timestamptz), ?,
+				        sha256(convert_to(gen_random_uuid()::text, 'UTF8')))
 				""", dealership, customer, vehicle, serviceType, technician, bay, start, end, status);
 	}
 

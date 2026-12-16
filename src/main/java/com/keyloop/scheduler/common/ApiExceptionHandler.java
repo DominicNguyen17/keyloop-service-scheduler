@@ -41,6 +41,13 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
 		return ResponseEntity.status(ex.getStatus()).body(problemDetail(ex.getStatus(), ex.getCode(), ex.getMessage()));
 	}
 
+	@ExceptionHandler(InvalidFieldsException.class)
+	ResponseEntity<Object> handleInvalidFields(InvalidFieldsException ex) {
+		return validationFailed(ex.getMessages().entrySet().stream()
+			.map(error -> new InvalidField(error.getKey(), error.getValue()))
+			.toList());
+	}
+
 	@ExceptionHandler(Exception.class)
 	ResponseEntity<ProblemDetail> handleUnexpected(Exception ex) {
 		log.error("Unexpected error", ex);

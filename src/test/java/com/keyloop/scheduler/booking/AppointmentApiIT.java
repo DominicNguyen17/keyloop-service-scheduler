@@ -1,8 +1,6 @@
 package com.keyloop.scheduler.booking;
 
-import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.stream.Collectors;
 
 import com.jayway.jsonpath.JsonPath;
 import com.keyloop.scheduler.TestcontainersConfiguration;
@@ -18,29 +16,30 @@ import org.springframework.context.annotation.Import;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.test.json.JsonCompareMode;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
-import org.springframework.test.web.servlet.RequestBuilder;
 import org.springframework.test.web.servlet.ResultMatcher;
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.endsWith;
-import static org.hamcrest.Matchers.matchesPattern;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
- * Phase 3 acceptance tests for {@code POST /api/v1/appointments} and {@code GET /api/v1/appointments/{id}}.
+ * Scheduling acceptance tests for {@code POST /api/v1/appointments} (Phase 3, moved to the Phase 5 guest-booking
+ * request): opening hours, the business rules, capacity, assignment and vehicle overlap. Customer and vehicle
+ * matching, the confirmation and {@code GET /appointments/{reference}} live in {@link GuestBookingApiIT}.
  * <p>
  * Deliberately NOT {@code @Transactional}: open-in-view is off and responses are mapped INSIDE the
  * service transaction. A test transaction would keep the Hibernate session open around the request
- * and hide lazy-loading bugs. Appointments (and any {@code IT API} fixture rows) are deleted around
- * every test instead. Every 4xx assertion also checks that no appointment row was written.
+ * and hide lazy-loading bugs. Appointments, non-demo customers and vehicles, and {@code IT API} fixture rows are
+ * deleted around every test instead. Every 4xx assertion also checks that no appointment row was written.
+ * <p>
+ * The confirmation does not show the technician or bay, so the assignment is read from the appointment row,
+ * found by the hash of its booking reference.
  * <p>
  * Dates are far in the future so the tests never expire: 2099-01-05 is a Monday in GMT, so
  * {@code 09:00Z} is 09:00 in London and 10:00 in Berlin (CET); 2099-07-06 is a Monday in BST;
@@ -56,6 +55,14 @@ class AppointmentApiIT {
 	private static final String APPOINTMENTS = "/api/v1/appointments";
 	private static final String DAY = "2099-01-05";
 	private static final long UNKNOWN_ID = 999_999;
+	private static final String OWNED_BY_ANOTHER = "Vehicle %s is registered to another customer. "
+			+ "Ownership changes are made by the dealership, not through online booking.";
+	private static final String ALREADY_BOOKED =
+			"Vehicle %s already has a confirmed appointment overlapping the requested time";
+
+	private static final Guest JOHN = Guest.JOHN_FOCUS;
+	private static final Guest MARIA = Guest.MARIA_FIAT;
+	private static final Guest LENA = Guest.LENA_GOLF;
 
 	@Autowired
 	MockMvc mvc;
@@ -71,11 +78,7 @@ class AppointmentApiIT {
 	long fullService;
 	long tyreRotation;
 	long john;
-	long maria;
-	long lena;
-	long focus; // John's
-	long fiat; // Maria's
-	long golf; // Lena's
+	long focus; // John's LD19KXP
 	long alice; // London: OIL_CHANGE, FULL_SERVICE, TYRE_ROTATION
 	long bob; // London: OIL_CHANGE, BRAKE_SERVICE
 	long carol; // London: TYRE_ROTATION
@@ -91,12 +94,8 @@ class AppointmentApiIT {
 		brakeService = serviceType("BRAKE_SERVICE");
 		fullService = serviceType("FULL_SERVICE");
 		tyreRotation = serviceType("TYRE_ROTATION");
-		john = customer("john.carter@example.com");
-		maria = customer("maria.rossi@example.com");
-		lena = customer("lena.fischer@example.com");
-		focus = vehicle("WF0XXXGCDX1234567");
-		fiat = vehicle("ZFA31200000123456");
-		golf = vehicle("WVWZZZ1KZ8W123456");
+		john = id("SELECT id FROM customer WHERE phone = ?", "+447400123456");
+		focus = id("SELECT id FROM vehicle WHERE registration = ?", "LD19KXP");
 		alice = technician("Alice Smith");
 		bob = technician("Bob Jones");
 		carol = technician("Carol White");
@@ -115,39 +114,30 @@ class AppointmentApiIT {
 		long bay1 = bay(london, "Bay 1");
 
 		// When
-		ResultActions result = book(london, john, focus, oilChange, DAY + "T09:00:00Z");
+		ResultActions result = book(london, JOHN, oilChange, DAY + "T09:00:00Z");
 
 		// Then — response
 		result.andExpect(status().isCreated())
-			.andExpect(header().string("Location", matchesPattern(".*" + APPOINTMENTS + "/\\d+$")))
-			.andExpect(jsonPath("$.id").isNumber())
 			.andExpect(jsonPath("$.status").value("CONFIRMED"))
 			.andExpect(jsonPath("$.dealership.id").value(london))
 			.andExpect(jsonPath("$.dealership.name").value("Keyloop London"))
-			.andExpect(jsonPath("$.customerId").value(john))
-			.andExpect(jsonPath("$.vehicle.id").value(focus))
-			.andExpect(jsonPath("$.vehicle.vin").value("WF0XXXGCDX1234567"))
+			.andExpect(jsonPath("$.vehicle.registration").value("LD19KXP"))
 			.andExpect(jsonPath("$.serviceType.id").value(oilChange))
 			.andExpect(jsonPath("$.serviceType.code").value("OIL_CHANGE"))
 			.andExpect(jsonPath("$.serviceType.name").value("Oil change"))
 			.andExpect(jsonPath("$.serviceType.durationMinutes").value(30))
-			.andExpect(jsonPath("$.technician.id").value(alice))
-			.andExpect(jsonPath("$.technician.name").value("Alice Smith"))
-			.andExpect(jsonPath("$.serviceBay.id").value(bay1))
-			.andExpect(jsonPath("$.serviceBay.name").value("Bay 1"))
 			.andExpect(jsonPath("$.startTime").value(DAY + "T09:00:00Z"))
-			.andExpect(jsonPath("$.endTime").value(DAY + "T09:30:00Z"))
-			.andExpect(jsonPath("$.createdAt").value(matchesPattern("\\d{4}-\\d{2}-\\d{2}T.+Z")));
+			.andExpect(jsonPath("$.endTime").value(DAY + "T09:30:00Z"));
 
-		// Then — Location points at the created id, and the row is persisted with all six associations
-		long id = idOf(result);
-		result.andExpect(header().string("Location", endsWith(APPOINTMENTS + "/" + id)));
+		// Then — Location points at the reference, and the row is persisted with all six associations
+		String reference = referenceOf(result);
+		result.andExpect(header().string("Location", endsWith(APPOINTMENTS + "/" + reference)));
 		Map<String, Object> row = jdbc.queryForMap("""
 				SELECT dealership_id, customer_id, vehicle_id, service_type_id, technician_id, service_bay_id, status,
 				       to_char(start_time AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS start_time,
 				       to_char(end_time   AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS end_time
-				FROM appointment WHERE id = ?
-				""", id);
+				FROM appointment WHERE %s
+				""".formatted(Guest.BY_REFERENCE), reference);
 		assertThat(row).containsExactlyInAnyOrderEntriesOf(Map.of(
 				"dealership_id", london,
 				"customer_id", john,
@@ -163,7 +153,7 @@ class AppointmentApiIT {
 	@Test
 	void shouldReturnTimesInUtcWhenRequestUsesAnotherOffset() throws Exception {
 		// When — 10:00+01:00 is 09:00Z; FULL_SERVICE lasts 120 minutes
-		ResultActions result = book(london, john, focus, fullService, DAY + "T10:00:00+01:00");
+		ResultActions result = book(london, JOHN, fullService, DAY + "T10:00:00+01:00");
 
 		// Then
 		result.andExpect(status().isCreated())
@@ -173,15 +163,15 @@ class AppointmentApiIT {
 
 	@ParameterizedTest(name = "{0}")
 	@CsvSource(delimiter = '|', textBlock = """
-			London opens 08:00 GMT          | Keyloop London | john.carter@example.com  | WF0XXXGCDX1234567 | 2099-01-05T08:00:00Z
-			London ends exactly at 18:00    | Keyloop London | john.carter@example.com  | WF0XXXGCDX1234567 | 2099-01-05T17:30:00Z
-			Berlin opens 07:30 CET (06:30Z) | Keyloop Berlin | lena.fischer@example.com | WVWZZZ1KZ8W123456 | 2099-01-05T06:30:00Z
-			London opens 08:00 BST (07:00Z) | Keyloop London | john.carter@example.com  | WF0XXXGCDX1234567 | 2099-07-06T07:00:00Z
+			London opens 08:00 GMT          | Keyloop London | LD19KXP | 2099-01-05T08:00:00Z
+			London ends exactly at 18:00    | Keyloop London | LD19KXP | 2099-01-05T17:30:00Z
+			Berlin opens 07:30 CET (06:30Z) | Keyloop Berlin | BLF1234 | 2099-01-05T06:30:00Z
+			London opens 08:00 BST (07:00Z) | Keyloop London | LD19KXP | 2099-07-06T07:00:00Z
 			""")
-	void shouldBookWhenAppointmentTouchesOpeningHoursBoundary(String scenario, String dealership, String email,
-			String vin, String start) throws Exception {
+	void shouldBookWhenAppointmentTouchesOpeningHoursBoundary(String scenario, String dealership, String plate,
+			String start) throws Exception {
 		// When — OIL_CHANGE (30 min) is offered at both seed dealerships
-		ResultActions result = book(dealership(dealership), customer(email), vehicle(vin), oilChange, start);
+		ResultActions result = book(dealership(dealership), Guest.seeded(plate), oilChange, start);
 
 		// Then
 		result.andExpect(status().isCreated())
@@ -196,40 +186,12 @@ class AppointmentApiIT {
 		fixtureTechnician(nightShift, "IT API Night Tech", true, fullService);
 
 		// When — FULL_SERVICE (120 min) from 00:30 GMT on the spring-forward Sunday
-		ResultActions result = book(nightShift, john, focus, fullService, "2099-03-29T00:30:00Z");
+		ResultActions result = book(nightShift, JOHN, fullService, "2099-03-29T00:30:00Z");
 
 		// Then — 120 real minutes later is 02:30Z (03:30 BST local), not 02:30 local
 		result.andExpect(status().isCreated())
 			.andExpect(jsonPath("$.startTime").value("2099-03-29T00:30:00Z"))
 			.andExpect(jsonPath("$.endTime").value("2099-03-29T02:30:00Z"));
-	}
-
-	// ── GET /appointments/{id} ─────────────────────────────────────────────
-
-	@Test
-	void shouldReturnSameBodyWhenGettingBookedAppointment() throws Exception {
-		// Given
-		ResultActions booked = book(london, john, focus, oilChange, DAY + "T09:00:00Z")
-			.andExpect(status().isCreated());
-		String createdBody = booked.andReturn().getResponse().getContentAsString();
-
-		// When
-		ResultActions result = perform(get(APPOINTMENTS + "/" + idOf(booked)));
-
-		// Then
-		result.andExpect(status().isOk())
-			.andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
-			.andExpect(content().json(createdBody, JsonCompareMode.STRICT));
-	}
-
-	@Test
-	void shouldReturn404WhenAppointmentDoesNotExist() throws Exception {
-		// When
-		ResultActions result = perform(get(APPOINTMENTS + "/" + UNKNOWN_ID));
-
-		// Then
-		result.andExpectAll(problem(HttpStatus.NOT_FOUND, "NOT_FOUND",
-				"Appointment with id 999999 does not exist"));
 	}
 
 	// ── 404: unknown references ────────────────────────────────────────────
@@ -238,16 +200,14 @@ class AppointmentApiIT {
 	@CsvSource({
 			"dealershipId,  Dealership",
 			"serviceTypeId, Service type",
-			"customerId,    Customer",
-			"vehicleId,     Vehicle",
 	})
 	void shouldReturn404WhenReferencedResourceDoesNotExist(String field, String resource) throws Exception {
 		// Given
-		Map<String, Object> request = validRequest();
+		Map<String, Object> request = JOHN.request(london, oilChange, DAY + "T09:00:00Z");
 		request.put(field, UNKNOWN_ID);
 
 		// When
-		ResultActions result = post(toJson(request));
+		ResultActions result = post(Guest.toJson(request));
 
 		// Then
 		result.andExpectAll(problem(HttpStatus.NOT_FOUND, "NOT_FOUND",
@@ -259,7 +219,7 @@ class AppointmentApiIT {
 	@Test
 	void shouldReturn422WhenStartIsInThePast() throws Exception {
 		// When
-		ResultActions result = book(london, john, focus, oilChange, "2020-01-06T09:00:00Z");
+		ResultActions result = book(london, JOHN, oilChange, "2020-01-06T09:00:00Z");
 
 		// Then
 		result.andExpectAll(problem(HttpStatus.UNPROCESSABLE_CONTENT, "START_IN_PAST",
@@ -268,16 +228,15 @@ class AppointmentApiIT {
 
 	@ParameterizedTest(name = "{0}")
 	@CsvSource(delimiter = '|', textBlock = """
-			ends after close            | Keyloop London | john.carter@example.com  | WF0XXXGCDX1234567 | BRAKE_SERVICE | 2099-01-05T17:00:00Z | Requested time 17:00-18:30 is outside opening hours 08:00-18:00 (Europe/London)
-			starts before open          | Keyloop London | john.carter@example.com  | WF0XXXGCDX1234567 | OIL_CHANGE    | 2099-01-05T07:45:00Z | Requested time 07:45-08:15 is outside opening hours 08:00-18:00 (Europe/London)
-			before open in Berlin (CET) | Keyloop Berlin | lena.fischer@example.com | WVWZZZ1KZ8W123456 | OIL_CHANGE    | 2099-01-05T06:00:00Z | Requested time 07:00-07:30 is outside opening hours 07:30-17:30 (Europe/Berlin)
-			after close in London (BST) | Keyloop London | john.carter@example.com  | WF0XXXGCDX1234567 | OIL_CHANGE    | 2099-07-06T16:45:00Z | Requested time 17:45-18:15 is outside opening hours 08:00-18:00 (Europe/London)
+			ends after close            | Keyloop London | LD19KXP | BRAKE_SERVICE | 2099-01-05T17:00:00Z | Requested time 17:00-18:30 is outside opening hours 08:00-18:00 (Europe/London)
+			starts before open          | Keyloop London | LD19KXP | OIL_CHANGE    | 2099-01-05T07:45:00Z | Requested time 07:45-08:15 is outside opening hours 08:00-18:00 (Europe/London)
+			before open in Berlin (CET) | Keyloop Berlin | BLF1234 | OIL_CHANGE    | 2099-01-05T06:00:00Z | Requested time 07:00-07:30 is outside opening hours 07:30-17:30 (Europe/Berlin)
+			after close in London (BST) | Keyloop London | LD19KXP | OIL_CHANGE    | 2099-07-06T16:45:00Z | Requested time 17:45-18:15 is outside opening hours 08:00-18:00 (Europe/London)
 			""")
-	void shouldReturn422WhenOutsideOpeningHours(String scenario, String dealership, String email, String vin,
+	void shouldReturn422WhenOutsideOpeningHours(String scenario, String dealership, String plate,
 			String serviceCode, String start, String detail) throws Exception {
 		// When — opening hours are checked in the dealership's own zone
-		ResultActions result = book(dealership(dealership), customer(email), vehicle(vin),
-				serviceType(serviceCode), start);
+		ResultActions result = book(dealership(dealership), Guest.seeded(plate), serviceType(serviceCode), start);
 
 		// Then
 		result.andExpectAll(problem(HttpStatus.UNPROCESSABLE_CONTENT, "OUTSIDE_OPENING_HOURS", detail));
@@ -286,24 +245,26 @@ class AppointmentApiIT {
 	@Test
 	void shouldReturn422WhenVehicleIsNotOwnedByCustomer() throws Exception {
 		// When — the Fiat belongs to Maria, not John
-		ResultActions result = book(london, john, fiat, oilChange, DAY + "T09:00:00Z");
+		ResultActions result = book(london, JOHN.withVehicle("MR68FIA", "Fiat", "500"), oilChange,
+				DAY + "T09:00:00Z");
 
 		// Then
 		result.andExpectAll(problem(HttpStatus.UNPROCESSABLE_CONTENT, "VEHICLE_NOT_OWNED_BY_CUSTOMER",
-				"Vehicle with id " + fiat + " does not belong to customer with id " + john));
+				OWNED_BY_ANOTHER.formatted("MR68FIA")));
 	}
 
 	@Test
 	void shouldReportVehicleNotOwnedBeforeVehicleAlreadyBooked() throws Exception {
 		// Given — Maria's Fiat is booked 09:00-09:30
-		bookCreated(london, maria, fiat, oilChange, DAY + "T09:00:00Z");
+		bookCreated(london, MARIA, oilChange, DAY + "T09:00:00Z");
 
 		// When — John books Maria's Fiat at the same time: both rules fail, ownership (422) comes first
-		ResultActions result = book(london, john, fiat, brakeService, DAY + "T09:00:00Z");
+		ResultActions result = book(london, JOHN.withVehicle("MR68FIA", "Fiat", "500"), brakeService,
+				DAY + "T09:00:00Z");
 
 		// Then
 		result.andExpectAll(problem(HttpStatus.UNPROCESSABLE_CONTENT, "VEHICLE_NOT_OWNED_BY_CUSTOMER",
-				"Vehicle with id " + fiat + " does not belong to customer with id " + john));
+				OWNED_BY_ANOTHER.formatted("MR68FIA")));
 	}
 
 	@Test
@@ -312,7 +273,7 @@ class AppointmentApiIT {
 		long unoffered = fixtureServiceType("IT_API_UNOFFERED");
 
 		// When
-		ResultActions result = book(london, john, focus, unoffered, DAY + "T09:00:00Z");
+		ResultActions result = book(london, JOHN, unoffered, DAY + "T09:00:00Z");
 
 		// Then
 		result.andExpectAll(problem(HttpStatus.UNPROCESSABLE_CONTENT, "SERVICE_NOT_OFFERED",
@@ -327,7 +288,7 @@ class AppointmentApiIT {
 		fixtureTechnician(dealership, "IT API Inactive Tech", false, oilChange);
 
 		// When
-		ResultActions result = book(dealership, john, focus, oilChange, DAY + "T09:00:00Z");
+		ResultActions result = book(dealership, JOHN, oilChange, DAY + "T09:00:00Z");
 
 		// Then
 		result.andExpectAll(problem(HttpStatus.UNPROCESSABLE_CONTENT, "SERVICE_NOT_OFFERED",
@@ -341,7 +302,7 @@ class AppointmentApiIT {
 		fixtureTechnician(berlin, "IT API Berlin Tech", true, berlinOnly);
 
 		// When — booked in London
-		ResultActions result = book(london, john, focus, berlinOnly, DAY + "T09:00:00Z");
+		ResultActions result = book(london, JOHN, berlinOnly, DAY + "T09:00:00Z");
 
 		// Then
 		result.andExpectAll(problem(HttpStatus.UNPROCESSABLE_CONTENT, "SERVICE_NOT_OFFERED",
@@ -353,10 +314,10 @@ class AppointmentApiIT {
 	@Test
 	void shouldReturn409WhenOnlyQualifiedTechnicianIsBusy() throws Exception {
 		// Given — Bob is the only BRAKE_SERVICE technician in London: 09:00-10:30
-		bookCreated(london, john, focus, brakeService, DAY + "T09:00:00Z");
+		bookCreated(london, JOHN, brakeService, DAY + "T09:00:00Z");
 
 		// When — overlaps the tail of Bob's appointment
-		ResultActions result = book(london, maria, fiat, brakeService, DAY + "T10:00:00Z");
+		ResultActions result = book(london, MARIA, brakeService, DAY + "T10:00:00Z");
 
 		// Then
 		result.andExpectAll(problem(HttpStatus.CONFLICT, "NO_CAPACITY",
@@ -367,11 +328,11 @@ class AppointmentApiIT {
 	@Test
 	void shouldReturn409WhenOnlyUnqualifiedTechnicianIsFree() throws Exception {
 		// Given — Alice and Bob (the OIL_CHANGE technicians) are busy; Carol and Bay 3 are free
-		bookCreated(london, john, focus, oilChange, DAY + "T09:00:00Z");
-		bookCreated(london, maria, fiat, oilChange, DAY + "T09:00:00Z");
+		bookCreated(london, JOHN, oilChange, DAY + "T09:00:00Z");
+		bookCreated(london, MARIA, oilChange, DAY + "T09:00:00Z");
 
 		// When
-		ResultActions result = book(london, lena, golf, oilChange, DAY + "T09:00:00Z");
+		ResultActions result = book(london, LENA, oilChange, DAY + "T09:00:00Z");
 
 		// Then
 		result.andExpectAll(problem(HttpStatus.CONFLICT, "NO_CAPACITY",
@@ -386,10 +347,10 @@ class AppointmentApiIT {
 		fixtureBay(oneBay, "IT API Bay", true);
 		fixtureTechnician(oneBay, "IT API Tech One", true, oilChange);
 		fixtureTechnician(oneBay, "IT API Tech Two", true, oilChange);
-		bookCreated(oneBay, john, focus, oilChange, DAY + "T09:00:00Z");
+		bookCreated(oneBay, JOHN, oilChange, DAY + "T09:00:00Z");
 
 		// When — Tech Two is free, the only bay is not
-		ResultActions result = book(oneBay, maria, fiat, oilChange, DAY + "T09:00:00Z");
+		ResultActions result = book(oneBay, MARIA, oilChange, DAY + "T09:00:00Z");
 
 		// Then
 		result.andExpectAll(problem(HttpStatus.CONFLICT, "NO_CAPACITY",
@@ -400,10 +361,10 @@ class AppointmentApiIT {
 	@Test
 	void shouldReturn409WhenExistingBookingOverlapsOnlyTheTailOfRequest() throws Exception {
 		// Given — Bob, the only BRAKE_SERVICE technician in London, is booked 10:00-11:30
-		bookCreated(london, john, focus, brakeService, DAY + "T10:00:00Z");
+		bookCreated(london, JOHN, brakeService, DAY + "T10:00:00Z");
 
 		// When — 09:00-10:30 starts before Bob's booking and runs into it
-		ResultActions result = book(london, maria, fiat, brakeService, DAY + "T09:00:00Z");
+		ResultActions result = book(london, MARIA, brakeService, DAY + "T09:00:00Z");
 
 		// Then
 		result.andExpectAll(problem(HttpStatus.CONFLICT, "NO_CAPACITY",
@@ -414,10 +375,10 @@ class AppointmentApiIT {
 	@Test
 	void shouldReturn409WhenRequestContainsExistingBooking() throws Exception {
 		// Given — Alice (lowest-id OIL_CHANGE and only FULL_SERVICE technician) is booked 09:30-10:00
-		bookCreated(london, john, focus, oilChange, DAY + "T09:30:00Z");
+		bookCreated(london, JOHN, oilChange, DAY + "T09:30:00Z");
 
 		// When — FULL_SERVICE 09:00-11:00 contains Alice's booking; must be a 409, not a 500 from 23P01
-		ResultActions result = book(london, maria, fiat, fullService, DAY + "T09:00:00Z");
+		ResultActions result = book(london, MARIA, fullService, DAY + "T09:00:00Z");
 
 		// Then
 		result.andExpectAll(problem(HttpStatus.CONFLICT, "NO_CAPACITY",
@@ -433,7 +394,7 @@ class AppointmentApiIT {
 		fixtureTechnician(dealership, "IT API Tech", true, oilChange);
 
 		// When
-		ResultActions result = book(dealership, john, focus, oilChange, DAY + "T09:00:00Z");
+		ResultActions result = book(dealership, JOHN, oilChange, DAY + "T09:00:00Z");
 
 		// Then
 		result.andExpectAll(problem(HttpStatus.CONFLICT, "NO_CAPACITY",
@@ -446,66 +407,63 @@ class AppointmentApiIT {
 	@Test
 	void shouldAssignNextQualifiedTechnicianWhenLowestIdOneIsBusy() throws Exception {
 		// Given — Alice and Bay 1 are taken 09:00-09:30
-		bookCreated(london, john, focus, oilChange, DAY + "T09:00:00Z");
+		bookCreated(london, JOHN, oilChange, DAY + "T09:00:00Z");
 
 		// When
-		ResultActions result = book(london, maria, fiat, oilChange, DAY + "T09:00:00Z");
+		ResultActions result = book(london, MARIA, oilChange, DAY + "T09:00:00Z");
 
 		// Then
-		result.andExpect(status().isCreated())
-			.andExpect(jsonPath("$.technician.id").value(bob))
-			.andExpect(jsonPath("$.technician.name").value("Bob Jones"))
-			.andExpect(jsonPath("$.serviceBay.id").value(bay(london, "Bay 2")))
-			.andExpect(jsonPath("$.serviceBay.name").value("Bay 2"));
+		result.andExpect(status().isCreated());
+		assertThat(assignment(result)).containsExactlyInAnyOrderEntriesOf(
+				Map.of("technician_id", bob, "service_bay_id", bay(london, "Bay 2")));
 	}
 
 	@Test
 	void shouldSkipFreeUnqualifiedTechnicianWithLowerId() throws Exception {
 		// Given — Alice busy 09:00-11:00; Bob (lower id than Carol) is free but cannot do TYRE_ROTATION
-		bookCreated(london, john, focus, fullService, DAY + "T09:00:00Z");
+		bookCreated(london, JOHN, fullService, DAY + "T09:00:00Z");
 
 		// When
-		ResultActions result = book(london, maria, fiat, tyreRotation, DAY + "T09:00:00Z");
+		ResultActions result = book(london, MARIA, tyreRotation, DAY + "T09:00:00Z");
 
 		// Then
 		assertThat(bob).isLessThan(carol);
-		result.andExpect(status().isCreated())
-			.andExpect(jsonPath("$.technician.id").value(carol))
-			.andExpect(jsonPath("$.technician.name").value("Carol White"))
-			.andExpect(jsonPath("$.serviceBay.name").value("Bay 2"));
+		result.andExpect(status().isCreated());
+		assertThat(assignment(result)).containsExactlyInAnyOrderEntriesOf(
+				Map.of("technician_id", carol, "service_bay_id", bay(london, "Bay 2")));
 	}
 
 	@Test
 	void shouldAllowBackToBackBookingOnSameResources() throws Exception {
 		// Given — Focus, Alice and Bay 1 taken 09:00-09:30
-		bookCreated(london, john, focus, oilChange, DAY + "T09:00:00Z");
+		bookCreated(london, JOHN, oilChange, DAY + "T09:00:00Z");
 
 		// When — half-open intervals: 09:30 is free again for the same vehicle, technician and bay
-		ResultActions result = book(london, john, focus, oilChange, DAY + "T09:30:00Z");
+		ResultActions result = book(london, JOHN, oilChange, DAY + "T09:30:00Z");
 
 		// Then
 		result.andExpect(status().isCreated())
-			.andExpect(jsonPath("$.technician.id").value(alice))
-			.andExpect(jsonPath("$.serviceBay.name").value("Bay 1"))
 			.andExpect(jsonPath("$.startTime").value(DAY + "T09:30:00Z"))
 			.andExpect(jsonPath("$.endTime").value(DAY + "T10:00:00Z"));
+		assertThat(assignment(result)).containsExactlyInAnyOrderEntriesOf(
+				Map.of("technician_id", alice, "service_bay_id", bay(london, "Bay 1")));
 		assertThat(appointmentCount()).isEqualTo(2);
 	}
 
 	@Test
 	void shouldAllowBookingThatEndsWhenExistingBookingStarts() throws Exception {
 		// Given — Focus, Alice and Bay 1 taken 09:30-10:00
-		bookCreated(london, john, focus, oilChange, DAY + "T09:30:00Z");
+		bookCreated(london, JOHN, oilChange, DAY + "T09:30:00Z");
 
 		// When — 09:00-09:30 ends exactly when the existing booking starts
-		ResultActions result = book(london, john, focus, oilChange, DAY + "T09:00:00Z");
+		ResultActions result = book(london, JOHN, oilChange, DAY + "T09:00:00Z");
 
 		// Then
 		result.andExpect(status().isCreated())
-			.andExpect(jsonPath("$.technician.id").value(alice))
-			.andExpect(jsonPath("$.serviceBay.name").value("Bay 1"))
 			.andExpect(jsonPath("$.startTime").value(DAY + "T09:00:00Z"))
 			.andExpect(jsonPath("$.endTime").value(DAY + "T09:30:00Z"));
+		assertThat(assignment(result)).containsExactlyInAnyOrderEntriesOf(
+				Map.of("technician_id", alice, "service_bay_id", bay(london, "Bay 1")));
 		assertThat(appointmentCount()).isEqualTo(2);
 	}
 
@@ -517,12 +475,12 @@ class AppointmentApiIT {
 				DAY + "T09:00:00Z", DAY + "T09:30:00Z", "CANCELLED");
 
 		// When
-		ResultActions result = book(london, john, focus, oilChange, DAY + "T09:00:00Z");
+		ResultActions result = book(london, JOHN, oilChange, DAY + "T09:00:00Z");
 
 		// Then — cancelled bookings free every resource, so the lowest ids are assigned again
-		result.andExpect(status().isCreated())
-			.andExpect(jsonPath("$.technician.id").value(alice))
-			.andExpect(jsonPath("$.serviceBay.id").value(bay1));
+		result.andExpect(status().isCreated());
+		assertThat(assignment(result)).containsExactlyInAnyOrderEntriesOf(
+				Map.of("technician_id", alice, "service_bay_id", bay1));
 		assertThat(appointmentCount()).isEqualTo(2);
 	}
 
@@ -530,18 +488,18 @@ class AppointmentApiIT {
 	void shouldNeverAssignInactiveTechnicianWithLowerId() throws Exception {
 		// Given — the inactive OIL_CHANGE technician is created first, so has the lower id
 		long dealership = fixtureDealership("IT API Inactive Tech");
-		fixtureBay(dealership, "IT API Bay", true);
+		long bay = fixtureBay(dealership, "IT API Bay", true);
 		long inactive = fixtureTechnician(dealership, "IT API Inactive Tech", false, oilChange);
 		long active = fixtureTechnician(dealership, "IT API Active Tech", true, oilChange);
 
 		// When
-		ResultActions result = book(dealership, john, focus, oilChange, DAY + "T09:00:00Z");
+		ResultActions result = book(dealership, JOHN, oilChange, DAY + "T09:00:00Z");
 
 		// Then
 		assertThat(inactive).isLessThan(active);
-		result.andExpect(status().isCreated())
-			.andExpect(jsonPath("$.technician.id").value(active))
-			.andExpect(jsonPath("$.technician.name").value("IT API Active Tech"));
+		result.andExpect(status().isCreated());
+		assertThat(assignment(result)).containsExactlyInAnyOrderEntriesOf(
+				Map.of("technician_id", active, "service_bay_id", bay));
 	}
 
 	@Test
@@ -550,16 +508,16 @@ class AppointmentApiIT {
 		long dealership = fixtureDealership("IT API Inactive Bay");
 		long inactive = fixtureBay(dealership, "IT API Closed Bay", false);
 		long active = fixtureBay(dealership, "IT API Open Bay", true);
-		fixtureTechnician(dealership, "IT API Tech", true, oilChange);
+		long technician = fixtureTechnician(dealership, "IT API Tech", true, oilChange);
 
 		// When
-		ResultActions result = book(dealership, john, focus, oilChange, DAY + "T09:00:00Z");
+		ResultActions result = book(dealership, JOHN, oilChange, DAY + "T09:00:00Z");
 
 		// Then
 		assertThat(inactive).isLessThan(active);
-		result.andExpect(status().isCreated())
-			.andExpect(jsonPath("$.serviceBay.id").value(active))
-			.andExpect(jsonPath("$.serviceBay.name").value("IT API Open Bay"));
+		result.andExpect(status().isCreated());
+		assertThat(assignment(result)).containsExactlyInAnyOrderEntriesOf(
+				Map.of("technician_id", technician, "service_bay_id", active));
 	}
 
 	// ── 409: vehicle already booked ────────────────────────────────────────
@@ -567,41 +525,38 @@ class AppointmentApiIT {
 	@Test
 	void shouldReturn409WhenVehicleAlreadyBookedAtSameDealership() throws Exception {
 		// Given — Focus booked 09:00-09:30 with Alice
-		bookCreated(london, john, focus, oilChange, DAY + "T09:00:00Z");
+		bookCreated(london, JOHN, oilChange, DAY + "T09:00:00Z");
 
 		// When — Bob is free for brakes, so capacity is not the problem
-		ResultActions result = book(london, john, focus, brakeService, DAY + "T09:15:00Z");
+		ResultActions result = book(london, JOHN, brakeService, DAY + "T09:15:00Z");
 
 		// Then
-		result.andExpectAll(problem(HttpStatus.CONFLICT, "VEHICLE_ALREADY_BOOKED",
-				"Vehicle with id " + focus + " already has a confirmed appointment overlapping the requested time"));
+		result.andExpectAll(problem(HttpStatus.CONFLICT, "VEHICLE_ALREADY_BOOKED", ALREADY_BOOKED.formatted("LD19KXP")));
 		assertThat(appointmentCount()).isEqualTo(1);
 	}
 
 	@Test
 	void shouldReturn409WhenVehicleAlreadyBookedAtDifferentDealership() throws Exception {
 		// Given — Focus booked in London 09:00-09:30Z
-		bookCreated(london, john, focus, oilChange, DAY + "T09:00:00Z");
+		bookCreated(london, JOHN, oilChange, DAY + "T09:00:00Z");
 
 		// When — same instant in Berlin (10:00 local, open, Dieter free)
-		ResultActions result = book(berlin, john, focus, oilChange, DAY + "T09:00:00Z");
+		ResultActions result = book(berlin, JOHN, oilChange, DAY + "T09:00:00Z");
 
 		// Then
-		result.andExpectAll(problem(HttpStatus.CONFLICT, "VEHICLE_ALREADY_BOOKED",
-				"Vehicle with id " + focus + " already has a confirmed appointment overlapping the requested time"));
+		result.andExpectAll(problem(HttpStatus.CONFLICT, "VEHICLE_ALREADY_BOOKED", ALREADY_BOOKED.formatted("LD19KXP")));
 	}
 
 	@Test
 	void shouldReportVehicleAlreadyBookedBeforeNoCapacity() throws Exception {
 		// Given — Focus has Alice (the only FULL_SERVICE technician) 09:00-11:00
-		bookCreated(london, john, focus, fullService, DAY + "T09:00:00Z");
+		bookCreated(london, JOHN, fullService, DAY + "T09:00:00Z");
 
 		// When — both rules fail; the vehicle check comes first
-		ResultActions result = book(london, john, focus, fullService, DAY + "T10:00:00Z");
+		ResultActions result = book(london, JOHN, fullService, DAY + "T10:00:00Z");
 
 		// Then
-		result.andExpectAll(problem(HttpStatus.CONFLICT, "VEHICLE_ALREADY_BOOKED",
-				"Vehicle with id " + focus + " already has a confirmed appointment overlapping the requested time"));
+		result.andExpectAll(problem(HttpStatus.CONFLICT, "VEHICLE_ALREADY_BOOKED", ALREADY_BOOKED.formatted("LD19KXP")));
 	}
 
 	@ParameterizedTest(name = "{0}")
@@ -612,66 +567,41 @@ class AppointmentApiIT {
 	void shouldReturn409WhenVehicleBookingElsewhereOverlaps(String scenario, String existingStart,
 			String requestedService, String requestedStart) throws Exception {
 		// Given — Focus has a 30-minute OIL_CHANGE in London
-		bookCreated(london, john, focus, oilChange, existingStart);
+		bookCreated(london, JOHN, oilChange, existingStart);
 
 		// When — booked in Berlin, where Eva (brakes) and Dieter (full service) are free, so capacity is no issue
-		ResultActions result = book(berlin, john, focus, serviceType(requestedService), requestedStart);
+		ResultActions result = book(berlin, JOHN, serviceType(requestedService), requestedStart);
 
 		// Then
-		result.andExpectAll(problem(HttpStatus.CONFLICT, "VEHICLE_ALREADY_BOOKED",
-				"Vehicle with id " + focus + " already has a confirmed appointment overlapping the requested time"));
+		result.andExpectAll(problem(HttpStatus.CONFLICT, "VEHICLE_ALREADY_BOOKED", ALREADY_BOOKED.formatted("LD19KXP")));
 	}
 
 	// ── helpers: HTTP ──────────────────────────────────────────────────────
 
-	private ResultActions book(long dealership, long customer, long vehicle, long serviceType, String start)
-			throws Exception {
-		Map<String, Object> request = new LinkedHashMap<>();
-		request.put("dealershipId", dealership);
-		request.put("customerId", customer);
-		request.put("vehicleId", vehicle);
-		request.put("serviceTypeId", serviceType);
-		request.put("startTime", start);
-		return post(toJson(request));
+	private ResultActions book(long dealership, Guest guest, long serviceType, String start) throws Exception {
+		return post(guest.json(dealership, serviceType, start));
 	}
 
-	private void bookCreated(long dealership, long customer, long vehicle, long serviceType, String start)
-			throws Exception {
-		book(dealership, customer, vehicle, serviceType, start).andExpect(status().isCreated());
+	private void bookCreated(long dealership, Guest guest, long serviceType, String start) throws Exception {
+		book(dealership, guest, serviceType, start).andExpect(status().isCreated());
 	}
 
+	/** Every request goes through here, so {@link #problem} can check that a 4xx wrote no appointment row. */
 	private ResultActions post(String body) throws Exception {
-		return perform(MockMvcRequestBuilders.post(APPOINTMENTS)
+		appointmentsBeforeRequest = appointmentCount();
+		return mvc.perform(MockMvcRequestBuilders.post(APPOINTMENTS)
 			.contentType(MediaType.APPLICATION_JSON)
 			.content(body));
 	}
 
-	/** Every request goes through here, so {@link #problem} can check that a 4xx wrote no appointment row. */
-	private ResultActions perform(RequestBuilder request) throws Exception {
-		appointmentsBeforeRequest = appointmentCount();
-		return mvc.perform(request);
+	private static String referenceOf(ResultActions result) throws Exception {
+		return JsonPath.read(result.andReturn().getResponse().getContentAsString(), "$.bookingReference");
 	}
 
-	private Map<String, Object> validRequest() {
-		Map<String, Object> request = new LinkedHashMap<>();
-		request.put("dealershipId", london);
-		request.put("customerId", john);
-		request.put("vehicleId", focus);
-		request.put("serviceTypeId", oilChange);
-		request.put("startTime", DAY + "T09:00:00Z");
-		return request;
-	}
-
-	private static String toJson(Map<String, Object> fields) {
-		return fields.entrySet().stream()
-			.map(e -> "\"%s\": %s".formatted(e.getKey(),
-					e.getValue() instanceof String s ? "\"" + s + "\"" : String.valueOf(e.getValue())))
-			.collect(Collectors.joining(", ", "{", "}"));
-	}
-
-	private static long idOf(ResultActions result) throws Exception {
-		Number id = JsonPath.read(result.andReturn().getResponse().getContentAsString(), "$.id");
-		return id.longValue();
+	/** The technician and bay assigned to the booking, read from its row: the confirmation does not show them. */
+	private Map<String, Object> assignment(ResultActions result) throws Exception {
+		return jdbc.queryForMap("SELECT technician_id, service_bay_id FROM appointment WHERE " + Guest.BY_REFERENCE,
+				referenceOf(result));
 	}
 
 	/**
@@ -693,7 +623,7 @@ class AppointmentApiIT {
 	// ── helpers: database ──────────────────────────────────────────────────
 
 	private void deleteAppointmentsAndFixtures() {
-		jdbc.update("DELETE FROM appointment");
+		Guest.deleteBookingsAndGuests(jdbc);
 		jdbc.update("""
 				DELETE FROM technician_skill
 				WHERE technician_id IN (SELECT id FROM technician WHERE name LIKE 'IT API %')
@@ -710,9 +640,10 @@ class AppointmentApiIT {
 		return fixtureDealership(name, "Europe/London", "08:00", "18:00");
 	}
 
+	/** Always in GB, so the seeded UK phone numbers are read the same way as in London. */
 	private long fixtureDealership(String name, String zone, String opensAt, String closesAt) {
-		return id("INSERT INTO dealership (name, time_zone, opens_at, closes_at) "
-				+ "VALUES (?, ?, CAST(? AS time), CAST(? AS time)) RETURNING id", name, zone, opensAt, closesAt);
+		return id("INSERT INTO dealership (name, time_zone, country_code, opens_at, closes_at) "
+				+ "VALUES (?, ?, 'GB', CAST(? AS time), CAST(? AS time)) RETURNING id", name, zone, opensAt, closesAt);
 	}
 
 	private long fixtureBay(long dealership, String name, boolean active) {
@@ -733,13 +664,14 @@ class AppointmentApiIT {
 				code);
 	}
 
-	/** Plain JDBC, so the row can be CANCELLED from the start. */
+	/** Plain JDBC, so the row can be CANCELLED from the start; the reference hash is random. */
 	private void insertAppointment(long dealership, long customer, long vehicle, long serviceType, long technician,
 			long bay, String start, String end, String status) {
 		jdbc.update("""
 				INSERT INTO appointment (dealership_id, customer_id, vehicle_id, service_type_id, technician_id,
-				                         service_bay_id, start_time, end_time, status)
-				VALUES (?, ?, ?, ?, ?, ?, CAST(? AS timestamptz), CAST(? AS timestamptz), ?)
+				                         service_bay_id, start_time, end_time, status, booking_reference_hash)
+				VALUES (?, ?, ?, ?, ?, ?, CAST(? AS timestamptz), CAST(? AS timestamptz), ?,
+				        sha256(convert_to(gen_random_uuid()::text, 'UTF8')))
 				""", dealership, customer, vehicle, serviceType, technician, bay, start, end, status);
 	}
 
@@ -753,14 +685,6 @@ class AppointmentApiIT {
 
 	private long serviceType(String code) {
 		return id("SELECT id FROM service_type WHERE code = ?", code);
-	}
-
-	private long customer(String email) {
-		return id("SELECT id FROM customer WHERE email = ?", email);
-	}
-
-	private long vehicle(String vin) {
-		return id("SELECT id FROM vehicle WHERE vin = ?", vin);
 	}
 
 	private long technician(String name) {

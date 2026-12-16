@@ -395,3 +395,43 @@ Add one entry per meaningful interaction. Keep it honest: record what the AI got
   - phone and plate validation returns 400 after the dealership's 404, because it needs the dealership's country;
   - rule 9 now lets planned, not-run examples appear only in the README's labelled "planned" part, so the user's request for example bookings does not break the "every command was run" rule.
 - **Verification:** grep across `CLAUDE.md`, README, plan and design doc for id-based endpoints, `customerId`, "seeded" customers, old phase numbers and "8 phases". Every remaining hit is either labelled as today's code or as removed in Phase 5. No file under `src/` and no `pom.xml` line was edited in this step. The `src/` and `pom.xml` changes `git status` shows are the uncommitted Phase 4 work, which were already there when the session started.
+
+### 2026-12-16 — Phase 5: guest booking (TDD, review-driven second round)
+- **Phase:** Implementation
+- **Tool:** Claude Code (Claude Opus 5.5), with `test-writer` (red, three rounds), `backend-developer` (green, two rounds), and `code-reviewer` and `qa-subagent` run in parallel
+- **Prompt:** "do the next phase", after the user confirmed the three open calls: make and model required in every request; the phone check returns 400 after the dealership's 404; README scenarios stay "planned" until run.
+- **Baseline:** `./mvnw -B clean verify` on the committed Phase 4 code: 202 tests, 0 failures.
+- **Caught before red:** Claude checked the planned demo phone numbers against libphonenumber 9.0.45 itself. The UK "drama" numbers it had put in the docs (`07700 900xxx`) are **invalid** in libphonenumber. They were replaced with numbers from its example ranges (`07400 …`, `0151 23456789`) in every doc before any test used them.
+- **Red (round 1):** the existing API, concurrency, backstop and constraint tests moved to the guest-booking request. New tests: `GuestBookingApiIT` (83), `PhoneNumberNormalizerTest`, `RegistrationPlateTest`, `BookingReferenceTest`, two first-time-guest races, and JDBC tests for the new unique and CHECK constraints.
+  - Compilation failed only on the three missing pure classes.
+  - With throwaway stubs and a probe schema (deleted afterwards), every new test failed on an assertion, not on wiring.
+  - `test-writer` found three gaps the contract did not cover, each a 500 today: text longer than the columns, a lower-case VIN, and a new plate with another vehicle's VIN. Claude decided: length limits, VIN in any case stored upper case, and 422 `VIN_ALREADY_REGISTERED`. These were documented first, then tested.
+  - It also found that a race on the same new phone at **one** dealership never reaches the unique index, because the dealership lock serialises it. So the first-time races alternate between two dealerships.
+- **Green (round 1):**
+  - `backend-developer` added migrations V2 / V2_1 (demo) / V2_2, libphonenumber, and the pure normalisers and `BookingReference`.
+  - Find-or-create uses native `INSERT … ON CONFLICT DO NOTHING`. The vehicle insert has no conflict target, so a VIN clash is skipped as well.
+  - Also: lookup by reference hash, a day view without personal data, and the guest form in the harness. `CustomerController` and `GET /appointments/{id}` were removed.
+  - Result: 94 unit and 254 IT green. Claude re-ran the build independently (348 green) and compared file timestamps to show no test changed after green began.
+- **Reviews:** neither reviewer found a correctness bug in the booking path. `code-reviewer` traced every wait point and found no deadlock (40P01), no 23505 reaching the client, and no stale first-level cache. Findings:
+  - **A valid long German number gave a 500.** Claude confirmed it with libphonenumber: `030 1234567890123` is valid, but its E.164 form is 18 characters, longer than `varchar(16)`.
+  - **NUL in a name gave a 500**, and a newline was accepted.
+  - **Phone and plate had no size cap**, and both were echoed in full in the 400 (`detail` and `errors`).
+  - **A blank email was stored as `''`.**
+  - **The phone error named the dealership's country** even for `+49 …` input.
+  - **`country_code` had no CHECK.**
+  - **Missing tests:** the race cases (same new plate with different phones, same VIN on different plates, one guest with many plates), several order-of-checks pairs, a plate of only separators, and VIN edge cases.
+  - Both found that the README and design doc still described the id-based build.
+- **Red/green (round 2):**
+  - 25 new tests failed for the expected reasons. The rest passed at once and were kept as regression pins: the three races, the order-of-checks pairs, the VIN cases, and the 404 not echoing the reference.
+  - Green added the E.164 length check, the country-free message for `+` numbers, `@Size` caps on phone (32) and plate (20), a no-control-characters rule, blank email → NULL, and `ck_dealership_country_code` (added to V2 itself, which was not yet committed). It also fixed two harness nits.
+  - Claude fingerprinted every test file (SHA-1) before green and confirmed afterwards that all 20 were byte-identical.
+- **Gate (Claude):**
+  - `./mvnw -B clean verify` twice: 97 unit and 305 integration tests, 0 failures, both runs.
+  - Ran the app with `spring-boot:test-run`, on a throwaway database so the user's Compose data was not migrated.
+  - Ran README scenarios a–d with cURL. Each response matched the expected status, `code` and `detail`, and they are now in the README word for word. The PowerShell form `curl.exe … -d "@d.json"` was run as well.
+  - Checked by hand: GET by reference returns 200; `/appointments/1` and `/customers` return 404; the day view has no customer or vehicle data.
+  - Booked through the harness's guest form in the browser.
+- **Docs:**
+  - Design doc: §5 rewritten as the single built flow (with the two-stage 400 and the reason the VIN inference holds); §2 and §6 updated with the new rules and messages; §10.1 VIN probing; the "not built" labels removed.
+  - README: guest booking moved into Build/run/test (verified cURL and scenarios a–d, demo data, endpoints), Business rules, Tests and Harness, plus two Verification examples.
+  - `CLAUDE.md`: the current-state line and decisions updated. Plan: status set to Phases 0–5 built.

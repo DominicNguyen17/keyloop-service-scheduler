@@ -70,10 +70,10 @@ class ConstraintBackstopApiIT {
 		london = id("SELECT id FROM dealership WHERE name = 'Keyloop London'");
 		berlin = id("SELECT id FROM dealership WHERE name = 'Keyloop Berlin'");
 		oilChange = id("SELECT id FROM service_type WHERE code = 'OIL_CHANGE'");
-		john = id("SELECT id FROM customer WHERE email = 'john.carter@example.com'");
-		maria = id("SELECT id FROM customer WHERE email = 'maria.rossi@example.com'");
-		focus = id("SELECT id FROM vehicle WHERE vin = 'WF0XXXGCDX1234567'");
-		fiat = id("SELECT id FROM vehicle WHERE vin = 'ZFA31200000123456'");
+		john = id("SELECT id FROM customer WHERE phone = '+447400123456'");
+		maria = id("SELECT id FROM customer WHERE phone = '+447400654321'");
+		focus = id("SELECT id FROM vehicle WHERE registration = 'LD19KXP'");
+		fiat = id("SELECT id FROM vehicle WHERE registration = 'MR68FIA'");
 		alice = id("SELECT id FROM technician WHERE name = 'Alice Smith'");
 		bob = id("SELECT id FROM technician WHERE name = 'Bob Jones'");
 		londonBay1 = bay(london, "Bay 1");
@@ -96,11 +96,11 @@ class ConstraintBackstopApiIT {
 		long fixture = insertConfirmed(berlin, john, focus, dieter, bay(berlin, "Bay 1"));
 
 		// When — London booking gets Alice and London Bay 1, both genuinely free
-		ResultActions result = book(london, john, focus);
+		ResultActions result = book(london, Guest.JOHN_FOCUS);
 
 		// Then
 		expectConflict(result, "VEHICLE_ALREADY_BOOKED",
-				"Vehicle with id " + focus + " already has a confirmed appointment overlapping the requested time");
+				"Vehicle LD19KXP already has a confirmed appointment overlapping the requested time");
 		assertOnlyFixtureRemains(fixture);
 	}
 
@@ -110,7 +110,7 @@ class ConstraintBackstopApiIT {
 		long fixture = insertConfirmed(london, maria, fiat, alice, londonBay2);
 
 		// When — the allocator, blind to that row, picks Alice and Bay 1
-		ResultActions result = book(london, john, focus);
+		ResultActions result = book(london, Guest.JOHN_FOCUS);
 
 		// Then
 		expectConflict(result, "NO_CAPACITY", noCapacityDetail());
@@ -123,11 +123,28 @@ class ConstraintBackstopApiIT {
 		long fixture = insertConfirmed(london, maria, fiat, bob, londonBay1);
 
 		// When — the allocator, blind to that row, picks Alice and Bay 1
-		ResultActions result = book(london, john, focus);
+		ResultActions result = book(london, Guest.JOHN_FOCUS);
 
 		// Then
 		expectConflict(result, "NO_CAPACITY", noCapacityDetail());
 		assertOnlyFixtureRemains(fixture);
+	}
+
+	@Test
+	void shouldRollBackNewCustomerAndVehicleWhenConstraintRejectsInsert() throws Exception {
+		// Given — Alice busy with Maria's Fiat in Bay 2; the guest is new, so the booking creates both rows first
+		long fixture = insertConfirmed(london, maria, fiat, alice, londonBay2);
+		long customers = count("SELECT count(*) FROM customer");
+		long vehicles = count("SELECT count(*) FROM vehicle");
+
+		// When
+		ResultActions result = book(london, Guest.newGuest("IT API Backstop", "07400 444555", "IT BACK 1"));
+
+		// Then — the 23P01 rolled back the whole transaction, including the new customer and vehicle
+		expectConflict(result, "NO_CAPACITY", noCapacityDetail());
+		assertOnlyFixtureRemains(fixture);
+		assertThat(count("SELECT count(*) FROM customer")).isEqualTo(customers);
+		assertThat(count("SELECT count(*) FROM vehicle")).isEqualTo(vehicles);
 	}
 
 	// ── helpers ────────────────────────────────────────────────────────────
@@ -137,11 +154,9 @@ class ConstraintBackstopApiIT {
 				+ DAY + " at dealership " + london;
 	}
 
-	private ResultActions book(long dealership, long customer, long vehicle) throws Exception {
-		String json = """
-				{"dealershipId": %d, "customerId": %d, "vehicleId": %d, "serviceTypeId": %d, "startTime": "%s"}
-				""".formatted(dealership, customer, vehicle, oilChange, START);
-		return mvc.perform(post("/api/v1/appointments").contentType(MediaType.APPLICATION_JSON).content(json));
+	private ResultActions book(long dealership, Guest guest) throws Exception {
+		return mvc.perform(post("/api/v1/appointments").contentType(MediaType.APPLICATION_JSON)
+			.content(guest.json(dealership, oilChange, START)));
 	}
 
 	private static void expectConflict(ResultActions result, String code, String detail) throws Exception {
@@ -162,13 +177,18 @@ class ConstraintBackstopApiIT {
 	private long insertConfirmed(long dealership, long customer, long vehicle, long technician, long bay) {
 		return id("""
 				INSERT INTO appointment (dealership_id, customer_id, vehicle_id, service_type_id, technician_id,
-				                         service_bay_id, start_time, end_time, status)
-				VALUES (?, ?, ?, ?, ?, ?, CAST(? AS timestamptz), CAST(? AS timestamptz), 'CONFIRMED') RETURNING id
+				                         service_bay_id, start_time, end_time, status, booking_reference_hash)
+				VALUES (?, ?, ?, ?, ?, ?, CAST(? AS timestamptz), CAST(? AS timestamptz), 'CONFIRMED',
+				        sha256(convert_to(gen_random_uuid()::text, 'UTF8'))) RETURNING id
 				""", dealership, customer, vehicle, oilChange, technician, bay, START, END);
 	}
 
 	private void deleteAppointments() {
-		jdbc.update("DELETE FROM appointment");
+		Guest.deleteBookingsAndGuests(jdbc);
+	}
+
+	private long count(String sql) {
+		return jdbc.queryForObject(sql, Long.class);
 	}
 
 	private long bay(long dealership, String name) {

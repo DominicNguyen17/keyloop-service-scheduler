@@ -2,7 +2,7 @@
 
 The build follows `CLAUDE.md` (rules 1–9) and `docs/system-design.md`, which is the source of truth for the design. Every phase is **test-driven**.
 
-**Status (2026-12-16):** Phases 0–4 are built. Guest booking was approved after Phase 4, so it was inserted as **Phase 5**, before cancel. Cancel and availability moved to Phase 6, and cancel is built by booking reference only. Observability and packaging moved to Phases 7 and 8.
+**Status (2026-12-16):** Phases 0–5 are built. Guest booking was approved after Phase 4, so it was inserted as **Phase 5**, before cancel. Cancel and availability moved to Phase 6, and cancel is built by booking reference only. Observability and packaging moved to Phases 7 and 8.
 
 ## How every phase runs (TDD loop)
 
@@ -117,7 +117,7 @@ Tests and code come from different agents. That way the implementer cannot weake
 
 - **Red** (each API test asserts the status, the `code` and the exact `detail`):
   - `PhoneNumberNormalizerTest` (pure JUnit, parameterised):
-    - `07700 900123` with `GB` and `+44 7700 900123` both give `+447700900123`;
+    - `07400 123456` with `GB` and `+44 7400 123456` both give `+447400123456`;
     - `0151 23456789` with `DE` gives `+4915123456789`;
     - `+4915123456789` read at a `GB` dealership stays German;
     - `12345`, `abc` and a number too long are rejected with the exact message.
@@ -134,6 +134,9 @@ Tests and code come from different agents. That way the implementer cannot weake
     | New phone with a plate of another customer | 422 `VEHICLE_NOT_OWNED_BY_CUSTOMER` `Vehicle LD19KXP is registered to another customer. …`; no customer, vehicle or appointment written |
     | `customer.phone` = `12345` | 400 `VALIDATION_FAILED` `customer.phone '12345' is not a valid phone number for GB (the dealership's country)` |
     | Missing name, phone, plate, make or model | 400 `VALIDATION_FAILED`, one entry per field; email and VIN may be omitted |
+    | Name over 100, email over 254, make or model over 50 characters | 400 `must be at most N characters` per field |
+    | Lower-case VIN on a new plate | 201; stored upper case |
+    | New plate with a VIN of another vehicle | 422 `VIN_ALREADY_REGISTERED` `VIN WVWZZZ1KZ8W123456 is already registered to another vehicle`; nothing written |
     | New customer, but the slot is full (409) or in the past (422) | the error, and no customer or vehicle left behind |
     | `GET /appointments/{reference}` | 200, the same confirmation; an unknown reference or `GET /appointments/1` gives 404 `No appointment matches this booking reference` |
     | `GET /customers` | no longer exists |
@@ -157,8 +160,8 @@ Tests and code come from different agents. That way the implementer cannot weake
 
   | Customer | Phone (E.164) | Vehicles (plate → make model) |
   |---|---|---|
-  | John Carter | `+447700900123` | `LD19KXP` → Ford Focus, `LD21JGX` → Jaguar XE |
-  | Maria Rossi | `+447700900456` | `MR68FIA` → Fiat 500 |
+  | John Carter | `+447400123456` | `LD19KXP` → Ford Focus, `LD21JGX` → Jaguar XE |
+  | Maria Rossi | `+447400654321` | `MR68FIA` → Fiat 500 |
   | Lena Fischer | `+4915123456789` | `BLF1234` → Volkswagen Golf, `BLF5678` → BMW 3 Series |
 
   Dealerships: Keyloop London `GB`, Keyloop Berlin `DE`. The seeded VINs stay.

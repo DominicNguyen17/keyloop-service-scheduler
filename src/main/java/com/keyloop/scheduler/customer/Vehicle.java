@@ -23,6 +23,10 @@ public class Vehicle {
 	@ManyToOne(fetch = FetchType.LAZY, optional = false)
 	private Customer customer;
 
+	/** Normalised plate, unique: the vehicle's matching key. */
+	private String registration;
+
+	/** Optional, upper case, unique when present. */
 	private String vin;
 
 	private String make;

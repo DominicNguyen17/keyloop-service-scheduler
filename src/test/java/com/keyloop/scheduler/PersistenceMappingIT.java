@@ -2,16 +2,12 @@ package com.keyloop.scheduler;
 
 import java.time.Instant;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.List;
 
 import com.keyloop.scheduler.booking.Appointment;
 import com.keyloop.scheduler.booking.AppointmentRepository;
 import com.keyloop.scheduler.booking.AppointmentStatus;
-import com.keyloop.scheduler.customer.CustomerRepository;
-import com.keyloop.scheduler.customer.VehicleRepository;
-import com.keyloop.scheduler.dealership.DealershipRepository;
-import com.keyloop.scheduler.dealership.ServiceBayRepository;
-import com.keyloop.scheduler.dealership.ServiceTypeRepository;
 import com.keyloop.scheduler.dealership.TechnicianRepository;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -42,24 +38,9 @@ class PersistenceMappingIT {
 	AppointmentRepository appointments;
 
 	@Autowired
-	DealershipRepository dealerships;
-
-	@Autowired
-	ServiceBayRepository bays;
-
-	@Autowired
 	TechnicianRepository technicians;
 
-	@Autowired
-	ServiceTypeRepository serviceTypes;
-
-	@Autowired
-	CustomerRepository customers;
-
-	@Autowired
-	VehicleRepository vehicles;
-
-	// ── seed / demo data (V2) ──────────────────────────────────────────────
+	// ── seed / demo data (V1_1, V2_1) ──────────────────────────────────────
 
 	@Test
 	void shouldSeedAtLeastTwoDealershipsInDifferentIanaTimeZones() {
@@ -117,10 +98,31 @@ class PersistenceMappingIT {
 		assertThat(customersWithVehicles).isPositive();
 	}
 
-	// ── Appointment entity round trip ──────────────────────────────────────
+	@Test
+	void shouldSeedGuestBookingDemoDataWithCountriesPhonesAndPlates() {
+		// When
+		List<String> dealerships = jdbc.queryForList(
+				"SELECT name || ' ' || country_code FROM dealership ORDER BY id", String.class);
+		List<String> vehiclesByOwner = jdbc.queryForList("""
+				SELECT c.name || ' ' || c.phone || ' ' || v.registration || ' ' || v.make || ' ' || v.model
+				FROM vehicle v JOIN customer c ON c.id = v.customer_id
+				ORDER BY v.registration
+				""", String.class);
+
+		// Then — the values the README's example bookings rely on (docs/implementation-plan.md, Phase 5)
+		assertThat(dealerships).containsExactly("Keyloop London GB", "Keyloop Berlin DE");
+		assertThat(vehiclesByOwner).containsExactly(
+				"Lena Fischer +4915123456789 BLF1234 Volkswagen Golf",
+				"Lena Fischer +4915123456789 BLF5678 BMW 3 Series",
+				"John Carter +447400123456 LD19KXP Ford Focus",
+				"John Carter +447400123456 LD21JGX Jaguar XE",
+				"Maria Rossi +447400654321 MR68FIA Fiat 500");
+	}
+
+	// ── Appointment entity mapping ─────────────────────────────────────────
 
 	@Test
-	void shouldPersistAndReloadAppointmentWithAllAssociations() {
+	void shouldLoadAppointmentWithAllAssociations() {
 		// Given — a qualified technician, a bay at the same dealership and a customer's vehicle from the seed
 		var skill = jdbc.queryForMap("""
 				SELECT t.id AS technician_id, t.dealership_id, s.service_type_id
@@ -140,19 +142,17 @@ class PersistenceMappingIT {
 		Instant start = Instant.parse("2030-01-07T10:00:00Z");
 		Instant end = Instant.parse("2030-01-07T11:00:00Z");
 
-		Appointment appointment = new Appointment();
-		appointment.setDealership(dealerships.findById(dealershipId).orElseThrow());
-		appointment.setCustomer(customers.findById(customerId).orElseThrow());
-		appointment.setVehicle(vehicles.findById(vehicleId).orElseThrow());
-		appointment.setServiceType(serviceTypes.findById(serviceTypeId).orElseThrow());
-		appointment.setTechnician(technicians.findById(technicianId).orElseThrow());
-		appointment.setServiceBay(bays.findById(bayId).orElseThrow());
-		appointment.setStartTime(start);
-		appointment.setEndTime(end);
-		appointment.setStatus(AppointmentStatus.CONFIRMED);
+		// Given — inserted with plain JDBC, so the column defaults (version, created_at) apply. Saving through JPA,
+		// including the booking reference hash, is covered by the booking API tests.
+		long id = jdbc.queryForObject("""
+				INSERT INTO appointment (dealership_id, customer_id, vehicle_id, service_type_id, technician_id,
+				                         service_bay_id, start_time, end_time, status, booking_reference_hash)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'CONFIRMED', sha256(convert_to('persistence-mapping-it', 'UTF8')))
+				RETURNING id
+				""", Long.class, dealershipId, customerId, vehicleId, serviceTypeId, technicianId, bayId,
+				start.atOffset(ZoneOffset.UTC), end.atOffset(ZoneOffset.UTC));
 
 		// When
-		Long id = appointments.saveAndFlush(appointment).getId();
 		entityManager.clear();
 		Appointment reloaded = appointments.findById(id).orElseThrow();
 
@@ -165,12 +165,10 @@ class PersistenceMappingIT {
 		assertThat(reloaded.getServiceBay().getId()).isEqualTo(bayId);
 		assertThat(reloaded.getStartTime()).isEqualTo(start);
 		assertThat(reloaded.getEndTime()).isEqualTo(end);
+		// the enum is mapped by name, matching ck_appointment_status
 		assertThat(reloaded.getStatus()).isEqualTo(AppointmentStatus.CONFIRMED);
 		assertThat(reloaded.getVersion()).isZero();
 		assertThat(reloaded.getCreatedAt()).isNotNull();
-		// enum is stored by name, matching ck_appointment_status
-		assertThat(jdbc.queryForObject("SELECT status FROM appointment WHERE id = ?", String.class, id))
-				.isEqualTo("CONFIRMED");
 	}
 
 }

@@ -8,9 +8,9 @@ import org.mapstruct.Mapping;
 @Mapper
 interface AppointmentMapper {
 
-	@Mapping(target = "customerId", source = "customer.id")
-	AppointmentResponse toResponse(Appointment appointment);
+	@Mapping(target = "bookingReference", source = "bookingReference")
+	BookingConfirmation toConfirmation(Appointment appointment, String bookingReference);
 
-	List<AppointmentResponse> toResponses(List<Appointment> appointments);
+	List<DayViewAppointment> toDayView(List<Appointment> appointments);
 
 }
