@@ -10,7 +10,7 @@ The build follows `CLAUDE.md` (rules 1–7) and `docs/system-design.md`. Every p
 | 2. Green | `backend-developer` agent | Minimum production code to make the tests pass. The tests themselves are not edited. |
 | 3. Refactor | `backend-developer` agent | Clean up with all tests green. |
 | 4. Review | `code-reviewer` agent (+ `qa-subagent` on phases 3–4) | Check against the CLAUDE.md rules, look for bugs, look for missing cases. |
-| 5. Gate | Human + Claude Code | Run `./mvnw verify` locally. Check that red came before green. Add an `ai-log.md` entry. Commit. |
+| 5. Gate | Human + Claude Code | Run `./mvnw verify` locally. Check that red came before green. Check that the README matches the code and still has every section CLAUDE.md rule 9 requires. Add an `ai-log.md` entry. Commit. |
 
 Tests and code come from different agents. That way the implementer cannot weaken a test to make it pass, and the review step catches anything the tests miss.
 
@@ -72,7 +72,7 @@ Tests and code come from different agents. That way the implementer cannot weake
 
 **Goal:** `POST /appointments` and `GET /appointments/{id}`, with every error giving a clear message (rule 6).
 
-- **Red:** `BookingIntegrationTest` (MockMvc + Testcontainers). Each test asserts the **status, the `code` and the exact `detail` message**.
+- **Red:** `AppointmentApiIT` (MockMvc + Testcontainers). Each test asserts the **status, the `code` and the exact `detail` message**.
 
   | Request | Expected response |
   |---|---|
@@ -89,7 +89,7 @@ Tests and code come from different agents. That way the implementer cannot weake
   - Request and response records, plus a MapStruct `AppointmentMapper`.
   - `AppointmentController`.
   - `BookingService.book(...)` as one `@Transactional` method (rule 1), **without the dealership lock yet**. Phase 4 adds the lock, driven by its own failing test.
-  - The exception hierarchy (`NotFoundException`, `BusinessRuleException`, `ConflictException`) and an `ApiExceptionHandler` that produces `ProblemDetail` with `code` and `traceId`.
+  - The exception hierarchy (`NotFoundException`, `BusinessRuleException`, `ConflictException`) and an `ApiExceptionHandler` that produces `ProblemDetail` with `code` (the `traceId` is added in Phase 6 with tracing).
 - **Done when:** all cases are green and the `code-reviewer` + `qa-subagent` review findings are resolved.
 
 ## Phase 4: Concurrency hardening
@@ -100,6 +100,7 @@ Tests and code come from different agents. That way the implementer cannot weake
   - **Capacity 1** (1 technician, 1 bay): exactly 1 × 201 and 19 × 409, with 1 row in the database, and **no 500s**. This fails now because `23P01` is not yet mapped and surfaces as a 500.
   - **Capacity 2** (2 technicians, 2 bays): exactly 2 × 201 and 18 × 409. This fails now because without a lock every thread picks the lowest-id technician, so only one succeeds. This test is what justifies the lock.
   - Use `@RepeatedTest(5)` so a flaky pass cannot hide a race.
+  - Carried over from Phase 3: an unexpected exception returns 500 `INTERNAL_ERROR` `An unexpected error occurred` with no stack trace or SQL in the body.
 - **Green:**
   - `DealershipRepository.findByIdForUpdate` with `@Lock(PESSIMISTIC_WRITE)`, called first inside `book(...)`.
   - Map `DataIntegrityViolationException` with SQLSTATE `23P01` to 409, using the constraint name to pick the code (`VEHICLE_ALREADY_BOOKED` or `BOOKING_CONFLICT`).
@@ -122,6 +123,7 @@ Tests and code come from different agents. That way the implementer cannot weake
     - excludes past slots;
     - an unknown dealership or service type gives 404;
     - a missing `date` gives 400.
+    - Carried over from Phase 3 (rule 7, branches with no test yet): a missing or malformed query parameter (e.g. `date=abc`) gives 400 `VALIDATION_FAILED` naming the parameter, which covers the `has an invalid value` / framework-400 fallbacks in `ApiExceptionHandler`.
 - **Green:**
   - `cancel(...)` as a `@Transactional` method, with `@Version` on `Appointment`.
   - `AvailabilityController` and a service method that reuses `ResourceAllocator.freeSlots`.
@@ -167,9 +169,9 @@ Tests and code come from different agents. That way the implementer cannot weake
 
 | Brief requirement | Proven by |
 |---|---|
-| 1. Booking for a vehicle, service type and dealership at a desired time | `BookingIntegrationTest`, happy path and 404/422 cases |
-| 2. Bay **and** qualified technician free for the full duration | `ResourceAllocatorTest`, `BookingIntegrationTest` 409 cases, `ConcurrentBookingIT`, `AppointmentConstraintIT` |
-| 3. Persistent appointment linking customer, vehicle, technician and bay | `BookingIntegrationTest` (row asserted in the database), `GET /appointments/{id}` |
+| 1. Booking for a vehicle, service type and dealership at a desired time | `AppointmentApiIT`, happy path and 404/422 cases |
+| 2. Bay **and** qualified technician free for the full duration | `ResourceAllocatorTest`, `AppointmentApiIT` 409 cases, `ConcurrentBookingIT`, `AppointmentConstraintIT` |
+| 3. Persistent appointment linking customer, vehicle, technician and bay | `AppointmentApiIT` (row asserted in the database), `GET /appointments/{id}` |
 
 ## Prerequisites (checked 2026-12-16)
 

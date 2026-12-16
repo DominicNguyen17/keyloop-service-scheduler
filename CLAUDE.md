@@ -14,8 +14,8 @@ Spring Boot backend for Keyloop challenge Scenario A. Full design: `docs/system-
 5. **Avoid unnecessary complexity and premature optimization.** No interfaces with a single implementation, no caching, messaging, retries or extra infrastructure unless a requirement needs it. Put ideas in "Future work" in the design doc instead.
 6. **Every error carries a clear, human-readable message.** The `ProblemDetail.detail` must say exactly what went wrong, naming the resource and the id or value involved. A generic text like "Not Found" or "Bad Request" is never enough.
    - 404: `Vehicle with id 100 does not exist`
-   - 409: `No qualified technician and service bay are both free from 09:00 to 11:00 UTC at dealership 1`
-   - 422: `Requested time 18:30 is outside opening hours 08:00-18:00 (Europe/London)`
+   - 409: `No qualified technician and service bay are both free from 09:00 to 11:00 (Europe/London) on 2030-01-07 at dealership 1`
+   - 422: `Requested time 17:00-18:30 is outside opening hours 08:00-18:00 (Europe/London)`
    - 400 (validation): `startTime must not be null`, with one entry per invalid field
 
    Never expose stack traces, SQL or internal class names. A 500 says `An unexpected error occurred` plus the `traceId`. Tests assert the message as well as the status code.
@@ -25,6 +25,18 @@ Spring Boot backend for Keyloop challenge Scenario A. Full design: `docs/system-
    3. Refactor with the tests green.
 
    No production code without a test that required it. Start each feature from its acceptance criteria: unit tests for `ResourceAllocator` and the business rules, Testcontainers integration tests for the API, the constraints and concurrency. Commit or report in red/green steps so the TDD trail is visible.
+
+8. **The frontend is a test harness, not a product.** `src/main/resources/static/index.html` (plain HTML/CSS/JS, no build step, no framework) exists to test and demonstrate the backend. The backend is the primary deliverable. Do not over-engineer the frontend and never put business rules in the client: the UI sends requests and shows the API's answers, including errors, unchanged.
+
+9. **The README meets the assessment's requirements and is kept current.** The brief requires a `README.md` with (a) clear instructions to build, run and test the application, (b) a dedicated **AI Collaboration Narrative** section describing the high-level strategy for guiding the AI, the process for verifying and refining its output, and how the final quality of the code was ensured, and (c) a test suite that validates the core business logic. Keep these sections, in this order:
+   1. **Overview:** the scenario, what the service does, links to `docs/`, the stack.
+   2. **Build, run and test** (required): prerequisites, exact copy-pasteable commands, configuration variables, known pitfalls (e.g. port 5432 in use), and a cURL example. Every command must have been run successfully before it is written down.
+   3. **Business rules:** every rule the backend enforces, in plain language: assignment, validation, opening hours, conflicts, the order of checks with the status and `code` of each, and what is planned but not built. Keep it short; the detail lives in `docs/system-design.md` §2 and §6.
+   4. **Tests:** what the suite proves at each level (unit, database constraints, API), naming the test classes.
+   5. **Frontend test harness:** what it is for, and that it is not the deliverable (rule 8).
+   6. **AI Collaboration Narrative** (required): three subsections (*Strategy*, *Verification*, *Quality*), drawn from `docs/ai-log.md`, with concrete examples, including what the AI got wrong and how it was caught. Never claim something the log does not show.
+
+   Any change that adds or changes a business rule, a command, a configuration variable, an endpoint or a test class updates the README **in the same change**, together with `docs/system-design.md` where it applies. A phase is not done while the README disagrees with the code.
 
 ## Decisions already made (do not reopen without asking)
 

@@ -1,7 +1,47 @@
 package com.keyloop.scheduler.booking;
 
-import org.springframework.data.jpa.repository.JpaRepository;
+import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
 
+import org.springframework.data.jpa.repository.EntityGraph;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+
+/** Overlap predicates are half-open, {@code start < :end AND end > :start}, like {@link Interval#overlaps}. */
 public interface AppointmentRepository extends JpaRepository<Appointment, Long> {
+
+	/** Loads everything the API response shows in one query. */
+	@Override
+	@EntityGraph(attributePaths = { "dealership", "vehicle", "serviceType", "technician", "serviceBay" })
+	Optional<Appointment> findById(Long id);
+
+	/** Appointments of every status at the dealership starting in {@code [from, to)}, by start time then id. */
+	@EntityGraph(attributePaths = { "dealership", "vehicle", "serviceType", "technician", "serviceBay" })
+	@Query("""
+			select a from Appointment a
+			where a.dealership.id = :dealershipId and a.startTime >= :from and a.startTime < :to
+			order by a.startTime, a.id
+			""")
+	List<Appointment> findStartingBetween(long dealershipId, Instant from, Instant to);
+
+	/** CONFIRMED appointments at the dealership that overlap {@code [start, end)}, as allocator input. */
+	@Query("""
+			select new com.keyloop.scheduler.booking.BookedSlot(a.technician.id, a.serviceBay.id, a.startTime, a.endTime)
+			from Appointment a
+			where a.dealership.id = :dealershipId
+			  and a.status = com.keyloop.scheduler.booking.AppointmentStatus.CONFIRMED
+			  and a.startTime < :end and a.endTime > :start
+			""")
+	List<BookedSlot> findConfirmedSlotsOverlapping(long dealershipId, Instant start, Instant end);
+
+	/** True if the vehicle has a CONFIRMED appointment overlapping {@code [start, end)} at any dealership. */
+	@Query("""
+			select count(a) > 0 from Appointment a
+			where a.vehicle.id = :vehicleId
+			  and a.status = com.keyloop.scheduler.booking.AppointmentStatus.CONFIRMED
+			  and a.startTime < :end and a.endTime > :start
+			""")
+	boolean existsConfirmedForVehicleOverlapping(long vehicleId, Instant start, Instant end);
 
 }

@@ -32,7 +32,7 @@ The brief leaves these points open. Each one is the assumption we made.
 | Choosing the technician and bay | The system assigns both automatically, picking the free candidate with the lowest id so the result is deterministic. Clients do not choose. |
 | Opening hours | Each dealership has one daily `opens_at`–`closes_at` window and an IANA time zone. An appointment must start and end within that window on the same local day. |
 | Technician availability | Technicians work all of the dealership's opening hours. No rosters, breaks or leave. |
-| Time handling | The API takes ISO-8601 timestamps with an offset. Times are stored as `timestamptz` (UTC). Opening hours are checked in the dealership's zone, so daylight-saving changes are handled. |
+| Time handling | The API takes ISO-8601 timestamps with an offset; a timestamp without an offset is rejected. Start times must be on a whole minute (no seconds), so the stored value always equals the requested one. Times are stored as `timestamptz` (UTC). Opening hours are checked in the dealership's zone, so daylight-saving changes are handled. |
 | Interval semantics | Intervals are half-open `[start, end)`. An appointment ending at 10:00 does not conflict with one starting at 10:00. |
 | Customer and vehicle | Both are already registered (seeded). The request names the vehicle and customer, and the vehicle must belong to that customer. |
 | Vehicle double-booking | A vehicle cannot be in two confirmed appointments that overlap, at any dealership. |
@@ -241,6 +241,10 @@ Base path `/api/v1`. Bodies are JSON and times are ISO-8601 with an offset. The 
 | GET | `/appointments/{id}` | Fetch an appointment | 200 |
 | POST | `/appointments/{id}/cancel` | Cancel; frees the technician and bay | 200 |
 | GET | `/dealerships/{id}/availability?serviceTypeId=&date=` | Free start times on a local date | 200 |
+| GET | `/appointments?dealershipId=&date=` | A dealership's appointments (all statuses) starting on a local date | 200 |
+| GET | `/dealerships`, `/service-types`, `/customers` | Read-only seeded reference data (dealerships include bays, technicians and skills; customers include vehicles) | 200 |
+
+The last two rows exist for the frontend test harness (`src/main/resources/static/index.html`, served at `/`). It is a testing and demonstration interface, not a production frontend. It contains no business rules: it sends requests and shows the API's answers, errors included, unchanged.
 
 **Request:**
 
@@ -257,7 +261,7 @@ Base path `/api/v1`. Bodies are JSON and times are ISO-8601 with an offset. The 
 |---|---|---|
 | 400 | `MALFORMED_REQUEST` / `VALIDATION_FAILED` | The JSON cannot be parsed, or a field is missing or invalid |
 | 404 | `NOT_FOUND` | Unknown dealership, service type, customer, vehicle or appointment |
-| 409 | `NO_CAPACITY` | No free qualified technician and bay together for the whole duration |
+| 409 | `NO_CAPACITY` | No free qualified technician and bay together for the whole duration (also when the dealership has no active bay). If no *active* technician holds the skill at all, the answer is 422 `SERVICE_NOT_OFFERED` instead. |
 | 409 | `VEHICLE_ALREADY_BOOKED` | The vehicle already has an overlapping confirmed appointment |
 | 409 | `BOOKING_CONFLICT` | The database constraint rejected the insert (backstop) |
 | 409 | `INVALID_STATE` | Cancelling an appointment that is not confirmed |
@@ -340,7 +344,7 @@ The code is built test-first (TDD). Each behaviour starts as a failing test draw
 | Test | Type | Proves |
 |---|---|---|
 | `ResourceAllocatorTest` | pure JUnit, parameterised | Back-to-back bookings are allowed. Every overlap shape is rejected (start, end, containing, contained). Technician free but bay busy, and the reverse. An unqualified technician is never picked. Assignment is deterministic. Slot generation respects opening hours. |
-| `BookingIntegrationTest` | `@SpringBootTest` + Testcontainers + MockMvc | 201 happy path with a persisted record. The 404, 409 and 422 cases. Cancel frees the slot. |
+| `AppointmentApiIT` | `@SpringBootTest` + Testcontainers + MockMvc | 201 happy path with a persisted record. The 404, 409 and 422 cases. Cancel frees the slot. |
 | `ConcurrentBookingIT` | Testcontainers, `ExecutorService` + `CountDownLatch` | 20 parallel requests for a slot with capacity 1 give exactly one 201 and nineteen 409s, and one row. With capacity 2, exactly two are confirmed. |
 | `AppointmentConstraintIT` | Testcontainers, plain JDBC | Inserting overlapping rows while **bypassing the service** fails with SQLSTATE `23P01` for technician, bay and vehicle. Back-to-back rows and cancelled rows are accepted. |
 

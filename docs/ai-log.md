@@ -204,3 +204,104 @@ Add one entry per meaningful interaction. Keep it honest: record what the AI got
 - **Verification:**
   - Removing `step` made the tests fail to compile first (red), and the constant made them green.
   - `./mvnw -B clean verify`: 55 unit and 31 integration tests, 0 failures, BUILD SUCCESS.
+
+### 2026-12-16 — Phase 3: booking API (TDD, two review rounds)
+- **Phase:** Implementation
+- **Tool:** Claude Code (Claude Opus 5.5), with `test-writer` (red, twice), `backend-developer` (green, twice), `code-reviewer` and `qa-subagent` (in parallel)
+- **Prompt:** "Commit and start Phase 3". Before any test was written, Claude fixed the full API contract up front:
+  - JSON shapes
+  - every error `code` and its exact `detail` text
+  - the order in which the checks run
+
+  It also told `test-writer` not to make the API tests `@Transactional`. With open-in-view off, a test transaction would hide lazy-loading bugs.
+- **Round 1:**
+  - **Red:** `AppointmentApiIT` with 33 runs. All failed with 404 because the endpoint did not exist yet.
+  - **Green:**
+    - `AppointmentController`, `BookingService` (one `@Transactional book`, response mapped inside the transaction), and a MapStruct `AppointmentMapper`
+    - the `ApiException` hierarchy and `ApiExceptionHandler`
+    - JPQL queries with a half-open overlap
+    - `Technician.skills` mapping
+  - Result: 119/119 tests passed.
+- **Reviews (both in parallel). One blocker, in error handling: framework errors had no `code` (rule 6). The booking logic itself had no blockers:**
+  - `code-reviewer`:
+    - **Blocker (B1):** Spring's own errors (type mismatch, unknown route, 405, 415, framework 5xx) returned no `code` and leaked text such as "No static resource …", violating rule 6. Fixed in round 2.
+    - The new V2 index led with the wrong column, and no query needed it at this scale.
+  - `qa-subagent`: removing any of these query filters left every test green:
+    - `active`
+    - `status = CONFIRMED`
+    - the dealership filter
+    - the overlap shapes inside the query filters
+- **Round 2 (review-driven):**
+  - **Red:** 24 new tests.
+    - 12 failed and exposed **two real bugs**:
+      - `"dealershipId": 1.9` was truncated to 1 and **created a booking**.
+      - `"startTime": 4102470000` was accepted as epoch seconds.
+    - Seconds in `startTime` (`09:00:30Z`) were silently booked.
+    - Spring's own errors had no `code`.
+    - The other 12 passed straight away. They guard filters the code already applied correctly: cancelled rows, inactive technicians and bays, another dealership, partial overlaps, DST span, check precedence.
+  - **Green:**
+    - `accept-float-as-int: false`.
+    - A small `JacksonConfig` that rejects non-string Instants. The agent verified that Jackson 3 has no setting for this before writing code.
+    - A `@WholeMinute` constraint.
+    - One `handleExceptionInternal` override, so every framework error gets a `code` and every 5xx is generic.
+    - Field-named `VALIDATION_FAILED` for bad values.
+    - The V2 index removed.
+- **Decisions made by Claude, communicated to the user:**
+  - Start times must be on a whole minute (added to design §2).
+  - Unknown JSON fields are still ignored.
+  - "No active bay" returns 409 while "no active qualified technician" returns 422. This is documented in §6.
+  - `traceId` is deferred to Phase 6.
+  - A booking-horizon rule is left as future work. Until then, an absurd year returns a clean 500.
+- **Docs fixed:**
+  - The CLAUDE.md rule 6 examples now match the real messages.
+  - The test class name in the plan and the design is now `AppointmentApiIT`.
+  - Untested handler branches are carried to Phase 4 (500 path) and Phase 5 (query-parameter 400s).
+- **Verification:** ran `./mvnw -B clean verify` myself: 55 unit and 88 integration tests, 0 failures. Read `BookingService`, `ApiExceptionHandler` and `JacksonConfig`.
+- **Correction (same day):** the first version of this entry said "no blockers in the booking logic". That understated the review, which had one blocker (B1). The user spotted the inconsistency, and the entry was corrected.
+
+### 2026-12-16 — Frontend test harness
+- **Phase:** Implementation (between Phases 3 and 4)
+- **Tool:** Claude Code (Claude Opus 5.5), with `test-writer` (red) and `backend-developer` (green). Claude wrote the page itself.
+- **Prompt:** the user asked for a minimal, modern UI for manual testing, because raw API calls give no overview. They asked for a README note that the frontend is a testing and demonstration interface, that the backend is the primary deliverable, and that the client must not be over-engineered or hold business logic.
+- **Decisions:**
+  - The page is a single static `index.html` served by Spring Boot at `/`: plain HTML, CSS and JS, no framework and no build step.
+  - The UI holds no business rules. It sends requests and shows the status, `code` and `detail` exactly as the API returns them. Its only logic is presentation: converting the dealership's local wall time to a UTC instant, and drawing the timeline.
+  - The vehicle picker lists every vehicle with its owner, so the "vehicle not owned by customer" 422 can still be tested from the UI.
+  - The rule was recorded as CLAUDE.md rule 8, plus a README section and a note in design §6.
+- **Backend additions the UI needed, done with TDD:**
+  - Read-only endpoints: `GET /dealerships` (with bays, technicians and skills), `/service-types`, `/customers` (with vehicles), and `/appointments?dealershipId=&date=` (all statuses, local day in the dealership's zone).
+  - Red: 23 new tests, all failing with 404 or 405.
+  - Green: MapStruct mappers per feature, and Spring method validation so that missing query parameters are all reported in one VALIDATION_FAILED. This also covers the query-parameter 400 branches carried over from Phase 3.
+- **Verification:**
+  - `./mvnw -B clean verify`: 55 unit and 111 integration tests, 0 failures.
+  - Ran the app against compose PostgreSQL on port 55432 and drove the page in a browser. Every result matched the API's exact message:
+    - booking → 201, shown on the timeline
+    - full service for another customer → 409 NO_CAPACITY
+    - same vehicle again → 409 VEHICLE_ALREADY_BOOKED
+    - 17:45 tyre rotation → 422 OUTSIDE_OPENING_HOURS
+    - lookup `abc` → 400 VALIDATION_FAILED
+
+### 2026-12-16 — Business rules written into the README, and a new project rule
+- **Phase:** Documentation
+- **Tool:** Claude Code (Claude Opus 5.5)
+- **Prompt:** the user asked whether they could choose the technician and bay, or whether the choice was random. Claude explained that the server assigns them deterministically: the lowest-id free qualified technician and the lowest-id free bay. The user then asked for every piece of business logic to be noted in the README, and for this to become a project rule.
+- **Outcome:**
+  - The README has a new "Business rules" section: the booking rules in plain language, the order of checks with the status and `code` each one returns, and the rules planned for Phases 4 and 5.
+  - New CLAUDE.md rule 9: any change that adds or changes a business rule updates the README in the same change.
+  - The phase gate in `docs/implementation-plan.md` now checks this.
+- **Verification:** each rule in the README was checked against `BookingService`, `ResourceAllocator` and the design doc §2. Each one is covered by an existing test in `AppointmentApiIT` or `ResourceAllocatorTest`.
+
+### 2026-12-16 — README restructured to the assessment's requirements, and rule 9 widened
+- **Phase:** Documentation
+- **Tool:** Claude Code (Claude Opus 5.5)
+- **Prompt:** the user pasted the brief's README requirements: build/run/test instructions, a dedicated AI Collaboration Narrative (strategy, verification, quality), and a test suite for the core business logic. They asked whether business rules belong in the README. Claude advised keeping them, but short and below the required sections. The user then asked for the README to be restructured now, and for the requirements to become a project rule.
+- **Outcome:**
+  - The README now has these sections, in order: Overview, Build/run/test, Business rules (short), Tests, Frontend test harness, AI Collaboration Narrative (Strategy, Verification, Quality).
+  - CLAUDE.md rule 9 now lists the required sections and their order. It says every README command must be run successfully before it is written down, and the narrative must never claim anything the log does not show.
+  - The phase gate checks the README against rule 9.
+- **Revisions made:** Claude's first draft of the narrative was written in the first person and credited the user with things the AI did: the static-initializer suggestion and the manual browser test. It was reworded to state accurately who did what.
+- **Verification:** each command was run before it was kept:
+  - `./mvnw test`: 55 tests passed.
+  - `./mvnw spring-boot:test-run`: health UP, demo data served. The app process was stopped afterwards.
+  - The PowerShell cURL example: 201 on the first call, 409 `VEHICLE_ALREADY_BOOKED` on the second.
+  - `./mvnw clean verify` and Compose with `POSTGRES_PORT`/`DB_URL` were verified earlier the same day.

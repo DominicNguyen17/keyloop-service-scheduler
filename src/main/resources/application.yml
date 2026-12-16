@@ -5,6 +5,10 @@ spring:
     url: ${DB_URL:jdbc:postgresql://localhost:5432/scheduler}
     username: ${DB_USERNAME:scheduler}
     password: ${DB_PASSWORD:scheduler}
+  jackson:
+    deserialization:
+      # 1.9 for an id is an error, not id 1
+      accept-float-as-int: false
   flyway:
     locations: classpath:db/migration,classpath:db/demo
   jpa:

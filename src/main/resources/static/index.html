@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Service Scheduler · Test harness</title>
+<!-- Test harness for the backend (CLAUDE.md rule 8): no business rules here. The UI sends requests
+     and shows the API's answers unchanged. Client logic is presentation only (time zones, timeline). -->
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #fff; --text: #1d2330; --muted: #6b7385; --line: #e3e6ec;
+    --accent: #2f6fde; --ok: #1f8a4c; --warn: #b26b00; --err: #c0392b;
+    --block: #dbe7fd; --block-line: #2f6fde; --radius: 10px;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #14171d; --card: #1c2029; --text: #e6e9ef; --muted: #9aa3b5; --line: #2c3240;
+      --block: #233a63; --block-line: #6d9cf0; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font-size: 14px; }
+  header { display: flex; align-items: center; gap: 12px; padding: 14px 24px; border-bottom: 1px solid var(--line); background: var(--card); }
+  header h1 { font-size: 17px; font-weight: 600; margin: 0; }
+  .tag { font-size: 12px; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; }
+  main { display: grid; grid-template-columns: 340px 1fr; gap: 16px; padding: 16px 24px; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px; }
+  .card h2 { font-size: 14px; font-weight: 600; margin: 0 0 12px; }
+  .stack > * + * { margin-top: 16px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+  select, input, button { font: inherit; color: inherit; }
+  select, input { width: 100%; padding: 7px 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); }
+  .row { display: flex; gap: 8px; align-items: end; }
+  .row > * { flex: 1; }
+  button { padding: 8px 14px; border: 0; border-radius: 7px; background: var(--accent); color: #fff; cursor: pointer; font-weight: 500; }
+  button.secondary { background: transparent; color: var(--accent); border: 1px solid var(--line); }
+  button:disabled { opacity: .6; cursor: default; }
+  .hint { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .timeline { position: relative; margin-top: 8px; }
+  .axis, .lane { display: grid; grid-template-columns: 170px 1fr; align-items: center; }
+  .axis .ticks { position: relative; height: 18px; font-size: 11px; color: var(--muted); }
+  .axis .ticks span { position: absolute; transform: translateX(-50%); }
+  @media (max-width: 700px) {
+    .axis, .lane { grid-template-columns: 110px 1fr; }
+    .axis .ticks span:nth-child(even) { visibility: hidden; }
+  }
+  .lane { border-top: 1px solid var(--line); min-height: 38px; }
+  .lane .who { font-size: 13px; padding: 4px 8px 4px 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .lane .who small { display: block; color: var(--muted); font-size: 11px; }
+  .lane.inactive .who { color: var(--muted); text-decoration: line-through; }
+  .track { position: relative; height: 30px; background: repeating-linear-gradient(90deg, transparent 0 calc(var(--hour) - 1px), var(--line) calc(var(--hour) - 1px) var(--hour)); }
+  .block { position: absolute; top: 3px; bottom: 3px; background: var(--block); border-left: 3px solid var(--block-line); border-radius: 4px; font-size: 11px; padding: 2px 5px; overflow: hidden; white-space: nowrap; cursor: pointer; }
+  .block.cancelled { opacity: .45; border-left-style: dashed; }
+  .group { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 14px 0 2px; }
+  #schedule-table { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 13px; }
+  th, td { text-align: left; padding: 6px 8px; border-top: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; }
+  .status { font-weight: 600; }
+  .s2 { color: var(--ok); } .s4 { color: var(--warn); } .s5 { color: var(--err); }
+  pre { background: var(--bg); border: 1px solid var(--line); border-radius: 7px; padding: 10px; overflow: auto; max-height: 320px; font-size: 12px; margin: 8px 0 0; }
+  .log { list-style: none; padding: 0; margin: 8px 0 0; max-height: 180px; overflow: auto; font-size: 12px; }
+  .log li { padding: 4px 6px; border-radius: 5px; cursor: pointer; display: flex; gap: 8px; }
+  .log li:hover { background: var(--bg); }
+  .empty { color: var(--muted); font-size: 13px; padding: 12px 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Service Scheduler</h1>
+  <span class="tag">Test harness · the backend is the deliverable</span>
+</header>
+
+<main>
+  <div class="stack">
+    <section class="card">
+      <h2>Book appointment</h2>
+      <form id="book-form">
+        <label for="dealership">Dealership</label>
+        <select id="dealership" required></select>
+        <div class="hint" id="dealership-hint"></div>
+
+        <label for="customer">Customer</label>
+        <select id="customer" required></select>
+
+        <label for="vehicle">Vehicle</label>
+        <select id="vehicle" required></select>
+        <div class="hint">All vehicles are listed with their owner, so you can also test a vehicle the customer does not own.</div>
+
+        <label for="service-type">Service type</label>
+        <select id="service-type" required></select>
+
+        <div class="row">
+          <div><label for="date">Date</label><input id="date" type="date" required></div>
+          <div><label for="time">Start (dealership local)</label><input id="time" type="time" value="09:00" required></div>
+        </div>
+        <div class="hint" id="utc-hint"></div>
+
+        <div class="row" style="margin-top:14px"><button type="submit" id="book-btn">Book</button></div>
+      </form>
+    </section>
+
+    <section class="card">
+      <h2>Look up appointment</h2>
+      <form id="lookup-form" class="row">
+        <div><label for="lookup-id">Appointment id</label><input id="lookup-id" required></div>
+        <div style="flex:0"><button type="submit" class="secondary">Get</button></div>
+      </form>
+    </section>
+  </div>
+
+  <div class="stack">
+    <section class="card">
+      <div class="row" style="align-items:center">
+        <h2 style="margin:0">Day schedule</h2>
+        <div style="flex:0;white-space:nowrap"><button class="secondary" id="refresh-btn" type="button">Refresh</button></div>
+      </div>
+      <div class="hint" id="schedule-hint"></div>
+      <div id="timeline" class="timeline"></div>
+      <div id="schedule-table"></div>
+    </section>
+
+    <section class="card">
+      <h2>Last response</h2>
+      <div id="last-request" class="hint">No request yet.</div>
+      <pre id="last-body">—</pre>
+      <h2 style="margin-top:16px">Request log</h2>
+      <ul id="log" class="log"></ul>
+    </section>
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const state = { dealerships: [], customers: [], serviceTypes: [], log: [] };
+
+/** Builds an element; children are nodes or strings (always set as text, never parsed as HTML). */
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === 'class') node.className = v;
+    else if (k === 'style') node.style.cssText = v;
+    else if (k.startsWith('on')) node.addEventListener(k.slice(2), v);
+    else node.setAttribute(k, v);
+  }
+  for (const c of children.flat()) if (c != null) node.append(c);
+  return node;
+}
+
+// ---- API calls: every request and response is shown as-is in the "Last response" panel ----
+
+async function api(method, url, body) {
+  const options = { method, headers: { Accept: 'application/json, application/problem+json' } };
+  if (body !== undefined) {
+    options.headers['Content-Type'] = 'application/json';
+    options.body = JSON.stringify(body);
+  }
+  let status = 0, data = null;
+  try {
+    const res = await fetch(url, options);
+    status = res.status;
+    const text = await res.text();
+    try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+  } catch (e) {
+    data = { error: 'Network error: ' + e.message };
+  }
+  const entry = { method, url, body, status, data, at: new Date() };
+  state.log.unshift(entry);
+  state.log.length = Math.min(state.log.length, 30);
+  showResponse(entry);
+  renderLog();
+  return entry;
+}
+
+function showResponse(entry) {
+  const cls = 's' + String(entry.status)[0];
+  const summary = entry.data && entry.data.code ? ` · ${entry.data.code}` : '';
+  $('last-request').replaceChildren(
+    el('span', { class: 'status ' + cls }, String(entry.status || 'ERR')), ` ${entry.method} ${entry.url}${summary}`);
+  const shown = entry.body !== undefined ? { request: entry.body, response: entry.data } : entry.data;
+  $('last-body').textContent = JSON.stringify(shown, null, 2);
+}
+
+function renderLog() {
+  $('log').replaceChildren(...state.log.map((e) => el('li', { onclick: () => showResponse(e) },
+    el('span', { class: 'status s' + String(e.status)[0] }, String(e.status || 'ERR')),
+    `${e.at.toLocaleTimeString()} ${e.method} ${e.url}`)));
+}
+
+// ---- Time zones (presentation only): the dealership's local wall-clock time <-> UTC instant ----
+
+function zoneParts(epochMs, zone) {
+  const parts = new Intl.DateTimeFormat('en-GB', { timeZone: zone, hourCycle: 'h23', year: 'numeric', month: '2-digit',
+    day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }).formatToParts(new Date(epochMs));
+  return Object.fromEntries(parts.map((p) => [p.type, Number(p.value)]));
+}
+
+function offsetMs(epochMs, zone) {
+  const p = zoneParts(epochMs, zone);
+  return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) - epochMs;
+}
+
+/** Local date + time in `zone` -> ISO instant with Z, e.g. 2099-01-05T09:00:00Z. */
+function localToUtc(date, time, zone) {
+  const [y, m, d] = date.split('-').map(Number);
+  const [hh, mm] = time.split(':').map(Number);
+  const wall = Date.UTC(y, m - 1, d, hh, mm);
+  let utc = wall;
+  for (let i = 0; i < 2; i++) utc = wall - offsetMs(utc, zone);
+  return new Date(utc).toISOString().replace('.000Z', 'Z');
+}
+
+function localMinutes(iso, zone) {
+  const p = zoneParts(Date.parse(iso), zone);
+  return p.hour * 60 + p.minute;
+}
+
+const hhmm = (minutes) => String(Math.floor(minutes / 60)).padStart(2, '0') + ':' + String(minutes % 60).padStart(2, '0');
+const toMinutes = (t) => { const [h, m] = t.split(':').map(Number); return h * 60 + m; };
+
+// ---- Reference data ----
+
+async function loadReferenceData() {
+  const [d, c, s] = await Promise.all([
+    api('GET', '/api/v1/dealerships'), api('GET', '/api/v1/customers'), api('GET', '/api/v1/service-types')]);
+  state.dealerships = Array.isArray(d.data) ? d.data : [];
+  state.customers = Array.isArray(c.data) ? c.data : [];
+  state.serviceTypes = Array.isArray(s.data) ? s.data : [];
+
+  $('dealership').replaceChildren(...state.dealerships.map((x) => el('option', { value: x.id }, `${x.name} (#${x.id})`)));
+  $('customer').replaceChildren(...state.customers.map((x) => el('option', { value: x.id }, `${x.name} (#${x.id})`)));
+  $('vehicle').replaceChildren(...state.customers.map((cust) => el('optgroup', { label: `Owner: ${cust.name}` },
+    cust.vehicles.map((v) => el('option', { value: v.id }, `${v.make} ${v.model} · ${v.vin} (#${v.id})`)))));
+  $('service-type').replaceChildren(...state.serviceTypes.map((x) =>
+    el('option', { value: x.id }, `${x.name} · ${x.durationMinutes} min (#${x.id})`)));
+  syncVehicleToCustomer();
+  updateHints();
+}
+
+const currentDealership = () => state.dealerships.find((x) => String(x.id) === $('dealership').value);
+
+/** Preselects the customer's first vehicle; any vehicle can still be chosen. */
+function syncVehicleToCustomer() {
+  const customer = state.customers.find((x) => String(x.id) === $('customer').value);
+  if (customer && customer.vehicles.length) $('vehicle').value = customer.vehicles[0].id;
+}
+
+function updateHints() {
+  const d = currentDealership();
+  if (!d) return;
+  $('dealership-hint').textContent = `${d.timeZone} · open ${d.opensAt}–${d.closesAt}`;
+  $('utc-hint').textContent = $('date').value && $('time').value
+    ? `Sent as startTime ${localToUtc($('date').value, $('time').value, d.timeZone)}` : '';
+}
+
+// ---- Booking and lookup ----
+
+$('book-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const d = currentDealership();
+  if (!d) return;
+  $('book-btn').disabled = true;
+  const result = await api('POST', '/api/v1/appointments', {
+    dealershipId: Number($('dealership').value),
+    customerId: Number($('customer').value),
+    vehicleId: Number($('vehicle').value),
+    serviceTypeId: Number($('service-type').value),
+    startTime: localToUtc($('date').value, $('time').value, d.timeZone),
+  });
+  $('book-btn').disabled = false;
+  if (result.status === 201) loadSchedule(false);
+});
+
+$('lookup-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  api('GET', '/api/v1/appointments/' + encodeURIComponent($('lookup-id').value.trim()));
+});
+
+// ---- Day schedule: one lane per technician and per bay, blocks = appointments ----
+
+async function loadSchedule(showInPanel = true) {
+  const d = currentDealership();
+  const date = $('date').value;
+  if (!d || !date) return;
+  const url = `/api/v1/appointments?dealershipId=${d.id}&date=${date}`;
+  const result = showInPanel ? await api('GET', url) : await api('GET', url);
+  const appointments = Array.isArray(result.data) ? result.data : [];
+  renderSchedule(d, date, appointments);
+}
+
+function renderSchedule(d, date, appointments) {
+  const open = toMinutes(d.opensAt), close = toMinutes(d.closesAt), span = close - open;
+  $('schedule-hint').textContent = `${d.name} · ${date} · ${d.timeZone} · ${appointments.length} appointment(s)`;
+
+  const pct = (minutes) => ((Math.min(Math.max(minutes, open), close) - open) / span) * 100;
+  const hourWidth = `${(60 / span) * 100}%`;
+
+  const ticks = [];
+  for (let m = Math.ceil(open / 60) * 60; m <= close; m += 60) {
+    ticks.push(el('span', { style: `left:${pct(m)}%` }, hhmm(m)));
+  }
+
+  const lane = (label, sub, inactive, matches) => {
+    const track = el('div', { class: 'track', style: `--hour:${hourWidth}` });
+    for (const a of appointments.filter(matches)) {
+      const s = localMinutes(a.startTime, d.timeZone), e = localMinutes(a.endTime, d.timeZone);
+      const text = `#${a.id} ${a.serviceType.code} ${hhmm(s)}–${hhmm(e)}`;
+      track.append(el('div', {
+        class: 'block' + (a.status === 'CANCELLED' ? ' cancelled' : ''),
+        style: `left:${pct(s)}%;width:${Math.max(pct(e) - pct(s), 0.5)}%`,
+        title: `${text}\n${a.status}\nVehicle ${a.vehicle.vin}\n${a.technician.name} · ${a.serviceBay.name}`,
+        onclick: () => api('GET', '/api/v1/appointments/' + a.id),
+      }, text));
+    }
+    return el('div', { class: 'lane' + (inactive ? ' inactive' : '') },
+      el('div', { class: 'who' }, label, sub ? el('small', {}, sub) : null), track);
+  };
+
+  $('timeline').replaceChildren(
+    el('div', { class: 'axis' }, el('div'), el('div', { class: 'ticks' }, ticks)),
+    el('div', { class: 'group' }, 'Technicians'),
+    ...d.technicians.map((t) => lane(t.name, t.skills.join(', '), !t.active, (a) => a.technician.id === t.id)),
+    el('div', { class: 'group' }, 'Service bays'),
+    ...d.serviceBays.map((b) => lane(b.name, null, !b.active, (a) => a.serviceBay.id === b.id)));
+
+  $('schedule-table').replaceChildren(appointments.length === 0
+    ? el('div', { class: 'empty' }, 'No appointments on this day.')
+    : el('table', {},
+      el('thead', {}, el('tr', {}, ['Id', 'Local time', 'Service', 'Technician', 'Bay', 'Vehicle', 'Status'].map((h) => el('th', {}, h)))),
+      el('tbody', {}, appointments.map((a) => el('tr', {},
+        el('td', {}, '#' + a.id),
+        el('td', {}, `${hhmm(localMinutes(a.startTime, d.timeZone))}–${hhmm(localMinutes(a.endTime, d.timeZone))}`),
+        el('td', {}, a.serviceType.name),
+        el('td', {}, a.technician.name),
+        el('td', {}, a.serviceBay.name),
+        el('td', {}, a.vehicle.vin),
+        el('td', {}, a.status))))));
+}
+
+// ---- Wiring ----
+
+['dealership', 'date'].forEach((id) => $(id).addEventListener('change', () => { updateHints(); loadSchedule(); }));
+$('time').addEventListener('input', updateHints);
+$('customer').addEventListener('change', syncVehicleToCustomer);
+$('refresh-btn').addEventListener('click', () => loadSchedule());
+
+(async () => {
+  const tomorrow = new Date(Date.now() + 86400000);
+  $('date').value = tomorrow.toISOString().slice(0, 10);
+  await loadReferenceData();
+  await loadSchedule(false);
+})();
+</script>
+</body>
+</html>
