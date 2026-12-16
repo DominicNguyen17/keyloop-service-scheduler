@@ -1,22 +1,29 @@
 # System Design: Unified Service Scheduler (Keyloop Scenario A)
 
+> **Status, 2026-12-16.** This document is the source of truth for the design. Phases 0–4 of `docs/implementation-plan.md` are built. **Guest booking is designed and approved but not built:** it is Phase 5, and cancel by booking reference plus availability is Phase 6. Every part of this document that belongs to guest booking is marked *(guest booking, not built)*. Until Phase 5 lands, the code uses the id-based API: the booking request carries `customerId` and `vehicleId`, and `GET /appointments/{id}` and `GET /customers` exist. An id-based cancel will never be built.
+
 ## 1. Problem and scope
 
-The scheduler replaces manual booking of service appointments at car dealerships. A user asks for a service for a vehicle at a dealership at a chosen time. The system confirms the appointment only if a **service bay** and a **qualified technician** are both free for the **whole service duration**. It then stores an appointment that links the customer, vehicle, technician and bay.
+The scheduler replaces manual booking of service appointments at car dealerships. **Customers book online themselves**, so they no longer need to phone the dealership or visit the showroom. A customer asks for a service for their vehicle at a dealership at a chosen time. The system confirms the appointment only if a **service bay** and a **qualified technician** are both free for the **whole service duration**. It then stores an appointment that links the customer, vehicle, technician and bay.
 
 **Layer implemented:** the backend (REST API and PostgreSQL). The client side is stubbed with the OpenAPI spec and Swagger UI, plus cURL examples in the README.
 
 **In scope:**
-- book an appointment
-- get an appointment
-- cancel an appointment
-- list available start times for a day
+- book an appointment as a guest: no account, just contact details and the vehicle's registration plate *(guest booking, not built)*
+- find the returning customer by phone number, or create the customer and the vehicle during the booking *(guest booking, not built)*
+- return a booking confirmation with an unguessable booking reference *(guest booking, not built)*
+- get an appointment by its booking reference, instead of by id *(guest booking, not built: Phase 5)*
+- cancel an appointment by its booking reference *(not built: Phase 6)*
+- list available start times for a day *(not built: Phase 6)*
 
 **Out of scope (see §10):**
-- authentication
-- create/update/delete endpoints for reference data (it is seeded instead)
+- authentication, customer accounts and staff logins
+- verifying that the customer owns the phone number (SMS one-time code)
+- create/update/delete endpoints for dealerships, bays, technicians and service types (they are seeded)
+- vehicle ownership transfer (the DMS/CRM handles it, see §3)
 - technician shifts and holidays
-- notifications
+- notifications: no email or SMS confirmation
+- rate limiting (see §10.1)
 - idempotency keys
 - the frontend
 
@@ -34,7 +41,13 @@ The brief leaves these points open. Each one is the assumption we made.
 | Technician availability | Technicians work all of the dealership's opening hours. No rosters, breaks or leave. |
 | Time handling | The API takes ISO-8601 timestamps with an offset; a timestamp without an offset is rejected. Start times must be on a whole minute (no seconds), so the stored value always equals the requested one. Times are stored as `timestamptz` (UTC). Opening hours are checked in the dealership's zone, so daylight-saving changes are handled. |
 | Interval semantics | Intervals are half-open `[start, end)`. An appointment ending at 10:00 does not conflict with one starting at 10:00. |
-| Customer and vehicle | Both are already registered (seeded). The request names the vehicle and customer, and the vehicle must belong to that customer. |
+| Booking channel *(guest booking, not built)* | "Replace manual booking systems" means customers book online themselves, as **guests**: they give contact details and no account or login is needed. A customer never sees other customers or their vehicles. |
+| Customer identity *(guest booking, not built)* | The **phone number is the matching key**. It is normalised to E.164 (for example `+447700900123`) before every lookup and before it is stored. Parsing uses Google's libphonenumber: a number without a country code is read in the **dealership's country** (`dealership.country_code`), and a number with one (`+49…`) keeps it. A number that libphonenumber does not accept as valid is rejected with 400 `VALIDATION_FAILED`. If a customer with that phone number exists, that record is reused, and **its stored name and email are never overwritten** by what the booking form says. If not, a new customer is created. The phone number is **not verified** in the MVP (see §10.1). |
+| Vehicle identity *(guest booking, not built)* | A vehicle is identified by its **registration plate**, normalised to upper case without spaces or hyphens (`ab12 cde` → `AB12CDE`). Unknown plate: a new vehicle is created and linked to the matched or new customer. Plate already linked to this customer: that vehicle is used, and its stored make and model are not overwritten. Plate linked to **a different customer**: the booking is rejected with 422 `VEHICLE_NOT_OWNED_BY_CUSTOMER`. The scheduler **never transfers ownership**. The normalised plate is the vehicle's unique key in this MVP; the VIN is optional. Plates are not permanent, which has known limits (personalised plates, plate transfers, plate reuse: see §10.1). |
+| Required fields *(guest booking, not built)* | Customer: **name and phone required**, email optional. Vehicle: **plate required**; **make and model required** in every request, because the client cannot know whether the plate is new (they are stored only when it is); VIN optional (17 characters when given). A missing required field gives 400 `VALIDATION_FAILED`, one entry per field. When an existing customer or vehicle is matched, **none of the submitted details overwrite the stored ones**. |
+| Records created during booking *(guest booking, not built)* | The customer, the vehicle and the appointment are written in one transaction. If the booking is rejected (409 or 422), nothing is kept: no customer or vehicle is left behind without an appointment. |
+| Booking confirmation *(guest booking, not built)* | The `201` response is the confirmation: booking reference, dealership, vehicle, service type, start and end time. No email or SMS is sent. The frontend shows it. |
+| Booking reference *(guest booking, not built)* | A cryptographically random token (128 bits from `SecureRandom`, Base64url, 22 characters) is created for each booking and returned **once**, in the `201` response. Only its SHA-256 hash is stored. Customers view and cancel their booking with it; sequential appointment ids are never a public identifier. A lost reference cannot be recovered by the system (see §10.1). |
 | Vehicle double-booking | A vehicle cannot be in two confirmed appointments that overlap, at any dealership. |
 | "Real-time" | Availability is checked synchronously inside the booking transaction. Nothing is held or reserved before confirmation. |
 | Cancellation | Cancelling sets `status = CANCELLED`, which frees the technician and bay straight away. |
@@ -72,12 +85,19 @@ flowchart LR
 |---|---|
 | `AppointmentController`, `AvailabilityController` | Handle HTTP, apply Bean Validation, and map between DTOs and entities. They contain no business logic. |
 | `ApiExceptionHandler` | Turns exceptions into RFC 9457 `ProblemDetail` responses that carry a stable `code` and the `traceId`. |
-| `BookingService` | Owns the transaction. It locks the dealership, applies the business rules, asks the allocator for a technician and bay, and saves the result. It also handles cancel. |
+| `BookingService` | Owns the transaction. It locks the dealership, finds or creates the customer and the vehicle *(guest booking, not built)*, applies the business rules, asks the allocator for a technician and bay, and saves the result. It also handles cancel. |
 | `ResourceAllocator` | Pure function with no Spring or database dependencies. It detects overlaps and picks a free qualified technician and a free bay. Booking and the availability endpoint both use it. Its unit tests run in milliseconds. |
 | Repositories | Spring Data JPA, plus a query that loads a dealership's confirmed appointments for a day. |
 | PostgreSQL | Stores the data and is the final guard: exclusion constraints make overlapping appointments impossible. |
 | Flyway | Versioned SQL migrations for the schema, the constraints and the demo seed data. |
 | Actuator / Micrometer | Health probes, Prometheus metrics, and the trace ids written into the logs. |
+
+### System boundary: who owns customer and vehicle data
+
+- **In production**, customer and vehicle master data belongs to the dealer's DMS/CRM. The scheduler would look customers and vehicles up there (or keep a synchronised copy) and would not be the system of record. Ownership transfer, for example when a car is sold, is done and verified in the DMS/CRM.
+- **In this standalone MVP** there is no DMS to integrate with. The scheduler therefore stores customers and vehicles itself, and **guest booking creates them** *(guest booking, not built)*. They are no longer read-only seeded data. Dealerships, bays, technicians, skills and service types remain seeded and read-only.
+- **The scheduler never changes who owns a vehicle.** A plate that belongs to another customer is rejected, never moved.
+- Replacing the local tables with a DMS/CRM integration is future work (§10.2). The booking rules above do not change when that happens; only where the customer and vehicle come from does.
 
 ## 4. Data model
 
@@ -98,6 +118,7 @@ erDiagram
   DEALERSHIP { bigint id PK
     varchar name
     varchar time_zone
+    char country_code "ISO 3166, planned"
     time opens_at
     time closes_at }
   SERVICE_BAY { bigint id PK
@@ -116,10 +137,12 @@ erDiagram
     bigint service_type_id PK }
   CUSTOMER { bigint id PK
     varchar name
-    varchar email UK }
+    varchar phone UK "E.164, planned"
+    varchar email "no longer unique, planned" }
   VEHICLE { bigint id PK
     bigint customer_id FK
-    varchar vin UK
+    varchar registration UK "normalised plate, planned"
+    varchar vin UK "nullable, planned"
     varchar make
     varchar model }
   APPOINTMENT { bigint id PK
@@ -129,6 +152,7 @@ erDiagram
     bigint service_type_id FK
     bigint technician_id FK
     bigint service_bay_id FK
+    bytea booking_reference_hash UK "SHA-256, planned"
     timestamptz start_time
     timestamptz end_time
     varchar status
@@ -161,22 +185,75 @@ CONSTRAINT appointment_vehicle_no_overlap EXCLUDE USING gist
   - The technician is qualified for the service. A foreign key here would block revoking a skill from a technician who has past appointments.
   - The vehicle belongs to the customer. Ownership changes would break historical rows.
 
+### Guest booking schema changes *(guest booking, not built)*
+
+Applied migrations are never edited. Three new Flyway files, sketched here (final names are settled in the red step):
+
+`db/migration/V2__guest_booking.sql`: new columns and constraints, nullable for now.
+
+```sql
+ALTER TABLE dealership  ADD COLUMN country_code char(2);       -- ISO 3166-1 alpha-2, for national phone numbers
+ALTER TABLE customer    ADD COLUMN phone varchar(16);          -- E.164: '+' then at most 15 digits
+ALTER TABLE customer    ADD CONSTRAINT ck_customer_phone_e164 CHECK (phone ~ '^\+[1-9][0-9]{1,14}$');
+ALTER TABLE customer    ADD CONSTRAINT uq_customer_phone UNIQUE (phone);
+ALTER TABLE customer    DROP CONSTRAINT customer_email_key;    -- email is contact data, not identity
+ALTER TABLE customer    ALTER COLUMN email DROP NOT NULL;      -- email is optional
+ALTER TABLE vehicle     ADD COLUMN registration varchar(15);
+ALTER TABLE vehicle     ADD CONSTRAINT ck_vehicle_registration CHECK (registration ~ '^[A-Z0-9]{1,15}$');
+ALTER TABLE vehicle     ADD CONSTRAINT uq_vehicle_registration UNIQUE (registration);
+ALTER TABLE vehicle     ALTER COLUMN vin DROP NOT NULL;        -- optional; still unique when present
+ALTER TABLE appointment ADD COLUMN booking_reference_hash bytea;
+ALTER TABLE appointment ADD CONSTRAINT uq_appointment_booking_reference UNIQUE (booking_reference_hash);
+UPDATE appointment SET booking_reference_hash = sha256(convert_to(gen_random_uuid()::text, 'UTF8'));
+```
+
+`db/demo/V2_1__demo_guest_data.sql`: back-fills the demo rows: `GB` for Keyloop London, `DE` for Keyloop Berlin, and a phone number and plate for each seeded customer and vehicle (values in `docs/implementation-plan.md`, Phase 5).
+
+`db/migration/V2_2__guest_booking_not_null.sql`: `country_code`, `phone`, `registration` and `booking_reference_hash` become `NOT NULL`. It runs after the demo back-fill when demo data is loaded, and on empty tables when it is not.
+
+- **Unique phone and unique registration** are the database's guarantee that matching cannot create duplicates, including when two first-time bookings race (§5).
+- **Email loses its unique constraint.** Phone is the identity now. If email stayed unique, a new customer whose email is already on another record would fail with a database error.
+- **The CHECK constraints** stop a value that skipped normalisation from being stored, on every write path.
+- **`booking_reference_hash`** stores SHA-256 of the token, never the token. A fast hash is enough because the token is 128 random bits: it cannot be guessed, so there is nothing to brute-force offline. Seeded appointments get the hash of a random value nobody knows.
+
 ## 5. Booking and concurrency
 
 ### Overlap rule
 
 `[s1, e1)` and `[s2, e2)` overlap when `s1 < e2 && s2 < e1`. The allocator and PostgreSQL's `&&` on `'[)'` ranges use the same rule, so the application and the database cannot disagree.
 
-### Strategy: lock the dealership, with exclusion constraints as backstop (Option A)
+### Strategy: lock the dealership and the vehicle, with exclusion constraints as backstop (Option A)
 
-Each booking runs in **one transaction**:
+Each booking runs in **one transaction**, under PostgreSQL's default READ COMMITTED isolation:
 
-1. `SELECT … FOR UPDATE` on the dealership row, which serialises bookings within that dealership.
-2. Load the qualified active technicians, the active bays, and the dealership's confirmed appointments for that local day.
-3. `ResourceAllocator.allocate(...)` picks the lowest-id free technician and the lowest-id free bay. If there is no pair, the response is 409 `NO_CAPACITY`.
-4. Insert the `CONFIRMED` appointment and commit, which releases the lock.
+1. Lock the dealership row (`@Lock(PESSIMISTIC_WRITE)`, which Hibernate renders as `FOR NO KEY UPDATE` on PostgreSQL). This serialises bookings within that dealership. An unknown dealership is a 404 before any lock is taken.
+2. Load the service type and the customer (404 if missing), then lock the vehicle row the same way. The vehicle lock covers the one case the dealership lock cannot: the same vehicle booked at two dealerships at once. Without it, those two inserts could deadlock on the vehicle exclusion constraint (`40P01`). This was seen in the Phase 4 red run.
+3. Check the rules (future start, opening hours, ownership, service offered), then load the qualified active technicians, the active bays, and the confirmed appointments that overlap the requested interval. Because of READ COMMITTED, a request that waited on a lock sees the winner's committed row here.
+4. `ResourceAllocator.allocate(...)` picks the lowest-id free technician and the lowest-id free bay. If there is no pair, the response is 409 `NO_CAPACITY`.
+5. Insert the `CONFIRMED` appointment and commit, which releases both locks.
 
-Bookings for other dealerships still run in parallel. If the exclusion constraints ever reject an insert (SQLSTATE `23P01`), the error is mapped to 409. This can happen if a future code path skips the lock, or when the same vehicle is booked at two dealerships concurrently.
+**No lock cycle:** every booking takes at most one dealership lock and then one vehicle lock, always in that order. Technicians and bays belong to one dealership through composite foreign keys, so the dealership lock covers them. Nothing else takes row locks. Cancel (Phase 6) must keep this order, or take no locks.
+
+Bookings for other dealerships still run in parallel. If the exclusion constraints ever reject an insert (SQLSTATE `23P01`), which is only possible on a code path that skips the locks, the error is mapped to the **same** 409 the pre-check gives. The vehicle constraint gives `VEHICLE_ALREADY_BOOKED`; the technician or bay constraint gives `NO_CAPACITY`. The constraint name comes from the PostgreSQL driver (`PSQLException`), because Hibernate 7 does not extract it for SQLSTATE `23P01`. That is why the driver is on the compile classpath.
+
+### Guest booking: find or create inside the same transaction *(guest booking, not built)*
+
+The request no longer carries `customerId` and `vehicleId`; it carries contact details and a registration plate. The dealership lock, the vehicle lock, the rules, the allocation and the exclusion constraints all stay. Everything still runs in **one transaction**, and the checks run in this order (the first failure is returned):
+
+1. **Well-formed request** (Bean Validation in the controller): required fields present, email well-formed when given, start time with an offset. Otherwise 400 `VALIDATION_FAILED`, one entry per field.
+2. **Lock the dealership row** (404 if unknown). Load the service type (404 if unknown).
+3. **Normalise the phone number** with libphonenumber, reading national numbers in the dealership's country, and **normalise the plate**. An invalid phone number or an empty or invalid plate gives 400 `VALIDATION_FAILED`. This check needs the dealership's country, so it runs after step 2.
+4. **Rules that do not depend on the customer:** start in the future (422 `START_IN_PAST`), inside opening hours (422 `OUTSIDE_OPENING_HOURS`).
+5. **Customer:** `INSERT … ON CONFLICT (phone) DO NOTHING`, then read the row by phone. An existing customer is used as stored; nothing is updated.
+6. **Vehicle:** `INSERT … ON CONFLICT (registration) DO NOTHING` for this customer, then read the row by plate **with the vehicle lock** (`FOR NO KEY UPDATE`, as today). If its `customer_id` is a different customer: 422 `VEHICLE_NOT_OWNED_BY_CUSTOMER`. An existing vehicle is used as stored; nothing is updated.
+7. **The remaining checks, unchanged:** service offered (422 `SERVICE_NOT_OFFERED`), vehicle overlap (409 `VEHICLE_ALREADY_BOOKED`), allocation (409 `NO_CAPACITY`).
+8. Generate the booking reference, insert the appointment with the reference's hash, commit, and return the reference in the response.
+
+Why this is safe under concurrency:
+
+- **Two first-time bookings with the same new phone or plate** (for example a double click, or two dealerships at once): the unique constraints let only one insert win. Under READ COMMITTED the other `INSERT … ON CONFLICT` waits for the winner, then does nothing, and the following `SELECT` sees the winner's row. Both bookings use the same customer and vehicle, and the existing vehicle lock and constraint decide which appointment wins. No duplicate customer or vehicle is possible, and no unique-violation error reaches the client.
+- **Lock order stays fixed:** dealership → customer → vehicle, at most one of each. A booking can only wait on a row of a later kind than the ones it already holds, so no cycle is possible.
+- **A rejected booking rolls back everything**, including a customer or vehicle it just created.
 
 ### Options considered
 
@@ -189,6 +266,8 @@ Bookings for other dealerships still run in parallel. If the exclusion constrain
 | `SERIALIZABLE` isolation | Correct, but triggers false-positive `40001` failures and needs retries everywhere. The guarantee is implicit and easy to lose. |
 
 ### Booking sequence (data flow)
+
+As built today. With guest booking *(guest booking, not built)*, the "load customer" and "lock vehicle" steps become "find or create customer by phone" and "find or create vehicle by plate, then lock it", and the 201 carries the booking reference.
 
 ```mermaid
 sequenceDiagram
@@ -203,10 +282,12 @@ sequenceDiagram
   C->>C: Bean Validation (400/422)
   C->>S: book(request)
   Note over S,DB: one @Transactional boundary
-  S->>DB: load service type, customer, vehicle (404 if missing)
-  S->>DB: SELECT dealership FOR UPDATE
+  S->>DB: lock dealership row (404 if missing)
+  S->>DB: load service type, customer (404 if missing)
+  S->>DB: lock vehicle row (404 if missing)
   S->>S: rules: future start, opening hours, ownership, service offered (422)
-  S->>DB: qualified techs, active bays, day's CONFIRMED appointments
+  S->>DB: vehicle overlap? (409 VEHICLE_ALREADY_BOOKED)
+  S->>DB: qualified techs, active bays, overlapping CONFIRMED appointments
   S->>A: allocate(interval, techs, bays, bookings)
   alt no free tech + bay pair
     A-->>S: empty
@@ -217,7 +298,7 @@ sequenceDiagram
     S->>DB: INSERT appointment (exclusion constraints check)
     alt 23P01 (backstop)
       DB-->>S: violation, rollback
-      C-->>Client: 409 (VEHICLE_ALREADY_BOOKED / BOOKING_CONFLICT)
+      C-->>Client: 409 (same code as the pre-check: VEHICLE_ALREADY_BOOKED / NO_CAPACITY)
     else commit
       DB-->>S: committed, lock released
       C-->>Client: 201 Created + Location
@@ -235,37 +316,71 @@ The result is advisory and reserves nothing; `POST /appointments` remains the au
 
 Base path `/api/v1`. Bodies are JSON and times are ISO-8601 with an offset. The full contract is in `docs/openapi.yaml`, generated by springdoc, and Swagger UI is served at `/swagger-ui.html`.
 
+### Endpoints with guest booking *(guest booking, not built)*
+
 | Method | Path | Purpose | Success |
 |---|---|---|---|
-| POST | `/appointments` | Book: check availability and assign a technician and bay | 201 + `Location` |
-| GET | `/appointments/{id}` | Fetch an appointment | 200 |
-| POST | `/appointments/{id}/cancel` | Cancel; frees the technician and bay | 200 |
-| GET | `/dealerships/{id}/availability?serviceTypeId=&date=` | Free start times on a local date | 200 |
-| GET | `/appointments?dealershipId=&date=` | A dealership's appointments (all statuses) starting on a local date | 200 |
-| GET | `/dealerships`, `/service-types`, `/customers` | Read-only seeded reference data (dealerships include bays, technicians and skills; customers include vehicles) | 200 |
+| POST | `/appointments` | Guest booking: find or create the customer and vehicle, check availability, assign a technician and bay | 201 + `Location: /api/v1/appointments/{reference}` |
+| GET | `/appointments/{reference}` | The booking confirmation, looked up by booking reference | 200 |
+| POST | `/appointments/{reference}/cancel` | Cancel by booking reference; frees the technician and bay | 200 |
+| GET | `/dealerships/{id}/availability?serviceTypeId=&date=` | Free start times on a local date (unchanged) | 200 |
+| GET | `/appointments?dealershipId=&date=` | Dealership day view for the harness: times, service, technician, bay and status. **No customer data, no vehicle data, no ids that act as booking identifiers, no booking references.** Today it returns the full appointment, including the appointment id, customer id and VIN; guest booking removes these. | 200 |
+| GET | `/dealerships`, `/service-types` | Read-only seeded reference data (unchanged) | 200 |
 
-The last two rows exist for the frontend test harness (`src/main/resources/static/index.html`, served at `/`). It is a testing and demonstration interface, not a production frontend. It contains no business rules: it sends requests and shows the API's answers, errors included, unchanged.
+**Removed or never built by id, with guest booking:**
+- `GET /appointments/{id}` is removed (Phase 5), and cancel is built by reference only (Phase 6), never by id. Sequential ids are guessable, so anyone could read or cancel other people's bookings.
+- `GET /customers`. It lists every customer's personal data and vehicles to anyone.
 
-**Request:**
+The day view and reference-data endpoints exist for the frontend test harness (`src/main/resources/static/index.html`, served at `/`). It is a testing and demonstration interface, not a production frontend. It contains no business rules: it sends requests and shows the API's answers, errors included, unchanged. With guest booking the harness replaces the customer and vehicle dropdowns with a contact-details form and a plate field, shows the confirmation, and has a "manage booking" box that takes a booking reference.
+
+**Request** *(guest booking, not built)*:
 
 ```json
-{ "dealershipId": 1, "customerId": 10, "vehicleId": 100, "serviceTypeId": 3,
-  "startTime": "2026-12-21T09:00:00+00:00" }
+{
+  "dealershipId": 1,
+  "serviceTypeId": 3,
+  "startTime": "2026-12-21T09:00:00+00:00",
+  "customer": { "name": "Ana Silva", "phone": "07700 900789", "email": "ana@example.com" },
+  "vehicle":  { "registration": "ab12 cde", "make": "Tesla", "model": "Model 3", "vin": null }
+}
 ```
 
-**Response (201):** the appointment, with its `status`, the assigned `technician` and `serviceBay`, and its `startTime` and `endTime`.
+- Required: `customer.name`, `customer.phone`, `vehicle.registration`, `vehicle.make`, `vehicle.model`. Optional: `customer.email`, `vehicle.vin`.
+- `customer.phone` is normalised to E.164 with libphonenumber, using the dealership's country for national numbers: `07700 900789` at Keyloop London (`GB`) becomes `+447700900789`; `0151 23456789` at Keyloop Berlin (`DE`) becomes `+4915123456789`.
+- `vehicle.registration` is normalised: `ab12 cde` becomes `AB12CDE`.
+- For a returning customer or a known vehicle, the submitted name, email, make and model are **not** used to update the stored record.
+- The client never sends a customer id, a vehicle id, a technician, a bay or an end time.
 
-**Error model:** `ProblemDetail` with `code` and `traceId`. Every `detail` is a clear, human-readable message that names the resource and the value involved, for example `Vehicle with id 100 does not exist`. Responses never include stack traces or SQL.
+**Response (201), the booking confirmation** *(guest booking, not built)*:
+
+```json
+{
+  "bookingReference": "q8Zt3VbN1xKc7LmP2rYw4A",
+  "status": "CONFIRMED",
+  "dealership":  { "id": 1, "name": "Keyloop London", "timeZone": "Europe/London" },
+  "vehicle":     { "registration": "AB12CDE", "make": "Tesla", "model": "Model 3" },
+  "serviceType": { "id": 3, "code": "FULL_SERVICE", "name": "Full service", "durationMinutes": 120 },
+  "startTime": "2026-12-21T09:00:00Z",
+  "endTime":   "2026-12-21T11:00:00Z"
+}
+```
+
+- The `bookingReference` is shown **only in this response**. The server keeps only its hash.
+- `GET /appointments/{reference}` returns the same shape. After cancel, `status` is `CANCELLED`.
+- The assigned technician and bay are recorded on the appointment (requirement 3) and shown in the staff day view. The customer's confirmation leaves them out because they are internal.
+- No internal appointment, customer or vehicle id is returned.
+
+**Error model:** `ProblemDetail` with `code` and `traceId`. Every `detail` is a clear, human-readable message that names the resource and the value involved, for example `Dealership with id 7 does not exist`. Responses never include stack traces or SQL. Two deliberate privacy exceptions *(guest booking)*: a 404 for a booking reference does not echo the reference, and a 422 for a vehicle owned by someone else does not name the other customer.
 
 | Status | `code` | When |
 |---|---|---|
-| 400 | `MALFORMED_REQUEST` / `VALIDATION_FAILED` | The JSON cannot be parsed, or a field is missing or invalid |
-| 404 | `NOT_FOUND` | Unknown dealership, service type, customer, vehicle or appointment |
+| 400 | `MALFORMED_REQUEST` / `VALIDATION_FAILED` | The JSON cannot be parsed, or a field is missing or invalid. Guest booking adds, for example: `customer.name must not be blank`, `customer.phone must not be blank`, `customer.phone '12345' is not a valid phone number for GB (the dealership's country)`, `vehicle.registration must not be blank`, `vehicle.registration 'AB-12-CDÉ' must contain only letters, digits, spaces and hyphens`, `vehicle.make must not be blank`, `customer.email 'ana@' is not a valid email address`. |
+| 404 | `NOT_FOUND` | Unknown dealership or service type. Guest booking: `No appointment matches this booking reference`. (Unknown customer and vehicle ids disappear, because the client no longer sends ids.) |
 | 409 | `NO_CAPACITY` | No free qualified technician and bay together for the whole duration (also when the dealership has no active bay). If no *active* technician holds the skill at all, the answer is 422 `SERVICE_NOT_OFFERED` instead. |
 | 409 | `VEHICLE_ALREADY_BOOKED` | The vehicle already has an overlapping confirmed appointment |
-| 409 | `BOOKING_CONFLICT` | The database constraint rejected the insert (backstop) |
-| 409 | `INVALID_STATE` | Cancelling an appointment that is not confirmed |
-| 422 | `START_IN_PAST`, `OUTSIDE_OPENING_HOURS`, `VEHICLE_NOT_OWNED_BY_CUSTOMER`, `SERVICE_NOT_OFFERED` | Business-rule failures |
+| 409 | `INVALID_STATE` | Cancelling an appointment that is not confirmed (Phase 6): `This appointment is already CANCELLED` |
+| 422 | `START_IN_PAST`, `OUTSIDE_OPENING_HOURS`, `SERVICE_NOT_OFFERED` | Business-rule failures |
+| 422 | `VEHICLE_NOT_OWNED_BY_CUSTOMER` | Guest booking: the plate is registered to a different customer. Detail: `Vehicle AB12CDE is registered to another customer. Ownership changes are made by the dealership, not through online booking.` |
 
 ## 7. Technology choices
 
@@ -284,6 +399,8 @@ The last two rows exist for the frontend test harness (`src/main/resources/stati
 | Testcontainers (PostgreSQL) | Tests run against real PostgreSQL. H2 cannot express exclusion constraints, so it would hide the very bugs we care about. |
 | Docker Compose, Maven Wrapper | One command runs PostgreSQL and the app. The build is reproducible without a local Maven install. |
 
+| Google libphonenumber *(guest booking, not built)* | Parses national and international phone numbers into E.164 for each country. Phone formats differ too much between countries (the UK and Germany are already seeded) for a hand-written regex to be correct. |
+
 **Deliberately not used:** Redis, Kafka, Spring Retry. No requirement needs them.
 
 ## 8. Observability
@@ -293,7 +410,8 @@ The last two rows exist for the frontend test harness (`src/main/resources/stati
 - Every line carries `traceId`/`spanId` from Micrometer Tracing. An incoming W3C `traceparent` header is honoured.
 - The trace id is returned in every `ProblemDetail`, so a support ticket links straight to the logs.
 - One INFO line per booking outcome, with `appointmentId`, `dealershipId`, `serviceType`, `technicianId`, `bayId`, `outcome` and `durationMs`.
-- No personal data in logs: ids only, never names, emails or VINs.
+- No personal data in logs: ids only, never names, emails, phone numbers, plates or VINs.
+- Never log a booking reference *(guest booking)*. Paths that contain one are logged only in templated form (`/appointments/{reference}`), which is what Micrometer's `uri` tag already does.
 
 **Metrics** at `/actuator/prometheus`:
 
@@ -328,14 +446,37 @@ The last two rows exist for the frontend test harness (`src/main/resources/stati
   - The allocation core is pure Java.
   - One exception handler, and no interfaces with only one implementation.
 
-## 10. Future work (deliberately not built)
+## 10. Open risks and future work
 
-- Authentication and authorization: an OAuth2/JWT resource server, with customers scoped to their own appointments.
+### 10.1 Open risks and security considerations (accepted for the MVP)
+
+These come with guest booking *(guest booking, not built)*. Each one is accepted on purpose and has a planned fix in §10.2.
+
+| Risk | Impact | Why accepted for the MVP | Mitigation later |
+|---|---|---|---|
+| **Phone ownership is not verified** | Anyone who knows a customer's phone number can book under that customer's record. A shared family phone joins two people into one customer. | No SMS provider in scope; notifications are out of scope. | SMS one-time code before the booking is confirmed. |
+| **Plate ownership can be probed** | The 422 `VEHICLE_NOT_OWNED_BY_CUSTOMER` tells a caller that a plate belongs to someone other than the given phone number. The detail never names the owner. | The user asked for a clear 422, and the leak is one bit. | Rate limiting, and phone verification before the ownership check. |
+| **No rate limiting** | Scripts can create many customers, vehicles and bookings, fill a dealership's capacity, or probe plates. Guessing booking references is not a practical risk: 128 random bits. | Rate limiting belongs at the gateway or reverse proxy, not in the service (rule 5). | Per-IP and per-phone limits on `POST /appointments`, and per-IP limits on the reference endpoints, at the API gateway. |
+| **A lost booking reference cannot be recovered** | The server stores only its hash, and no email is sent. A customer who loses it cannot view or cancel online and must contact the dealership, which has no staff tool to cancel either. | Storing only a hash is the safer trade-off; email is out of scope. | SMS or email verification of the customer's contact details, then a confirmation with a "manage your booking" link that can be re-sent; an authenticated staff cancel. |
+| **The booking reference travels in the URL** | It can end up in browser history or in proxy access logs. | It is the standard "manage your booking" link pattern; the app logs only the templated path (§8). | Move it to a header or a POST body, or make references expire after the appointment. |
+| **Staff endpoints are public** | The day view and Swagger UI are open to anyone, although the day view carries no personal data once guest booking is built. | Authentication is out of scope. | Staff login (see Authentication below). |
+| **A plate is not a permanent vehicle identity** | **Personalised plates** move from one car to another; a **plate transfer** on sale or re-registration leaves the plate linked to the old owner here; **plate reuse** (a plate reissued to another vehicle, or kept by the seller) makes the new car look like the old one. The result is a wrong 422 `VEHICLE_NOT_OWNED_BY_CUSTOMER`, or a booking attached to the old vehicle record with the old make and model. | The plate is the only identifier a guest reliably knows; the VIN is optional. The scheduler never transfers ownership, so a wrong match blocks a booking instead of moving a car between customers. | The DMS/CRM as the source of vehicle identity (VIN-based, with ownership history), and staff tools to correct a record. |
+| **Plates are unique worldwide, not per country** | Two countries could issue the same plate text; the second customer would get 422. Very unlikely with two seeded dealerships. | Keeps one simple unique key. | Unique on `(country_code, registration)`. |
+| **Personal data is collected with no retention rule** | Guest bookings create customer records that are never deleted (GDPR). | MVP scope. | A retention policy and deletion job, decided with the DMS/CRM owner. |
+
+### 10.2 Future work (deliberately not built)
+
+- **DMS/CRM integration** for customer and vehicle master data, replacing the local tables as the system of record (§3, system boundary). Ownership transfer stays in the DMS/CRM.
+- **SMS one-time code or email verification** to prove the customer owns the contact details before a guest booking is confirmed. Verified contact details also make a lost booking reference recoverable (re-send the link).
+- **Email or SMS confirmation** with a "manage your booking" link, through the transactional outbox below.
+- **Rate limiting** at the API gateway (§10.1).
+- Authentication and authorization: an OAuth2/JWT resource server, with customer accounts scoped to their own appointments, and staff logins for the day view and staff cancel.
 - An `Idempotency-Key` header so clients can safely retry `POST /appointments`.
 - Technician shifts and leave, opening hours per weekday, holidays, bay types, and buffer time between jobs.
 - A transactional outbox that emits `AppointmentConfirmed` for notifications and DMS integration.
 - Slot holds: a `HELD` status with a TTL, for "reserve, then confirm" flows.
 - Assigning the least-loaded technician instead of the lowest id.
+- A `lock_timeout` on booking transactions, and a 503 for lock or connection-pool timeouts. Today a transaction stuck holding a dealership lock would block that dealership's bookings until it ends, and enough of them could take all pooled connections. Lock timeouts and deadlocks currently surface as a generic 500.
 
 ## 11. Testing strategy
 
@@ -345,8 +486,20 @@ The code is built test-first (TDD). Each behaviour starts as a failing test draw
 |---|---|---|
 | `ResourceAllocatorTest` | pure JUnit, parameterised | Back-to-back bookings are allowed. Every overlap shape is rejected (start, end, containing, contained). Technician free but bay busy, and the reverse. An unqualified technician is never picked. Assignment is deterministic. Slot generation respects opening hours. |
 | `AppointmentApiIT` | `@SpringBootTest` + Testcontainers + MockMvc | 201 happy path with a persisted record. The 404, 409 and 422 cases. Cancel frees the slot. |
-| `ConcurrentBookingIT` | Testcontainers, `ExecutorService` + `CountDownLatch` | 20 parallel requests for a slot with capacity 1 give exactly one 201 and nineteen 409s, and one row. With capacity 2, exactly two are confirmed. |
+| `ConcurrentBookingIT` | Testcontainers, real HTTP, `ExecutorService` + `CountDownLatch`, each race `@RepeatedTest(5)` | 20 parallel requests for one slot: capacity 1 gives exactly one 201 and nineteen 409s; capacity 2 gives exactly two, on distinct technicians and bays. The same vehicle at two dealerships gives exactly one 201. Two dealerships do not block each other. Partly overlapping and back-to-back slots race correctly. Two deterministic tests hold a dealership or vehicle lock from JDBC, proving each lock is required. |
+| `ConstraintBackstopApiIT` | Spy on the repository to skip the pre-checks | When the database constraint itself rejects the insert, the client gets the same 409 the pre-check gives, and no row is written. |
 | `AppointmentConstraintIT` | Testcontainers, plain JDBC | Inserting overlapping rows while **bypassing the service** fails with SQLSTATE `23P01` for technician, bay and vehicle. Back-to-back rows and cancelled rows are accepted. |
+
+**Planned for guest booking (Phase 5) and cancel (Phase 6)** *(not built; names may change in the red step)*. Existing API, concurrency and backstop tests are moved to the guest-booking request in Phase 5; their assertions on scheduling stay the same.
+
+| Test | Type | Will prove |
+|---|---|---|
+| `PhoneNumberNormalizerTest`, `RegistrationPlateTest` | pure JUnit, parameterised | National and international forms of one number give the same E.164 value, using the dealership's country. Invalid numbers are rejected. Plates are upper-cased with spaces and hyphens removed. |
+| `BookingReferenceTest` | pure JUnit | References are 22 Base64url characters, differ every time, and the stored hash matches the token. |
+| `GuestBookingApiIT` (Phase 5) | Testcontainers + MockMvc | First booking creates a customer and a vehicle. A returning phone number in another format reuses the customer and leaves the stored name and email unchanged. A returning customer with a new plate gets a new vehicle. A known plate of the same customer is reused without changing make or model. A plate of another customer gives 422 with the exact detail and writes nothing. An invalid phone number gives 400 with the exact detail. Each missing required field gives 400. A 409 or 422 leaves no new customer or vehicle behind. Get works by reference; an unknown reference (including a numeric id) gives 404. `GET /customers` is gone. No response contains an internal appointment, customer or vehicle id. The stored appointment links customer, vehicle, technician and bay. |
+| Cancel by reference (Phase 6) | Testcontainers + MockMvc | Cancel by reference returns `CANCELLED` and frees the slot; cancelling twice gives 409 `INVALID_STATE`; an unknown reference gives 404. |
+| Concurrent first bookings | added to `ConcurrentBookingIT` | Parallel first-time bookings with the same new phone and plate create exactly one customer row and one vehicle row, with no 500s. |
+| Constraint tests | added to `AppointmentConstraintIT`, plain JDBC | A duplicate phone, plate or booking-reference hash is rejected (SQLSTATE `23505`), and a phone or plate that is not normalised is rejected by the CHECK (SQLSTATE `23514`). The overlap constraints still give `23P01`. |
 
 ## 12. How GenAI was used in the design phase
 

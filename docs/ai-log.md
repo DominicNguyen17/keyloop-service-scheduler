@@ -305,3 +305,93 @@ Add one entry per meaningful interaction. Keep it honest: record what the AI got
   - `./mvnw spring-boot:test-run`: health UP, demo data served. The app process was stopped afterwards.
   - The PowerShell cURL example: 201 on the first call, 409 `VEHICLE_ALREADY_BOOKED` on the second.
   - `./mvnw clean verify` and Compose with `POSTGRES_PORT`/`DB_URL` were verified earlier the same day.
+
+### 2026-12-16 — Phase 4: concurrency hardening (TDD, review-driven second round)
+- **Phase:** Implementation
+- **Tool:** Claude Code (Claude Opus 5.5), with `test-writer` (red, three times), `backend-developer` (green), and `code-reviewer` and `qa-subagent` run in parallel
+- **Prompt:** "Commit, then Phase 4". Claude committed Phase 3 as `c3ce75c`, then briefed the red step. The brief fixed one contract decision in advance: a database rejection (`23P01`) returns the **same** `code` and `detail` as the pre-check (`NO_CAPACITY` / `VEHICLE_ALREADY_BOOKED`), not the `BOOKING_CONFLICT` code the plan had named. That way clients get one consistent answer.
+- **Red:** `ConcurrentBookingIT` sends 20 real HTTP requests, released together by latches, and repeats each scenario 5 times. All 20 race repetitions failed with 500s. `test-writer` read the server log and found that the 500s were **not only unmapped `23P01`s but also `40P01` deadlocks**, because PostgreSQL checks exclusion constraints after inserting the index entry. It also pointed out something the plan had missed: the dealership lock cannot prevent this for the same vehicle booked at two dealerships at once.
+- **Decision (Claude):** take a vehicle row lock after the dealership lock. The order is always dealership → vehicle, one of each, so no cycle is possible. Keep the `23P01` mapping as a backstop, still with no retry. The user was told this extends the agreed Option A. It is now recorded in CLAUDE.md and design §5.
+- **Green:** `findByIdForUpdate` on the dealership and vehicle repositories, plus the backstop in `BookingService`. `backend-developer` found that Hibernate 7.4 cannot extract the constraint name for `23P01`: its extractor calls `Integer.parseInt` on the SQLSTATE. So the backstop reads the name from `PSQLException`, which required moving the PostgreSQL driver to compile scope. `code-reviewer` confirmed this from the Hibernate bytecode. Result: every race repetition passed on two consecutive clean builds.
+- **Reviews:**
+  - Both reviewers found no blockers. `code-reviewer` verified the lock SQL (`FOR NO KEY UPDATE`), that there is no stale cached entity, that no lock cycle is possible, the reliance on READ COMMITTED, and that rollback is clean.
+  - **Both reviewers independently caught the same flaw in the test strategy:** because the backstop returns the same 409 as the pre-check, the race tests would probably still pass if either lock were removed. The tests did not prove the locks were needed, which breaks rule 7.
+  - QA also found stale docs: the sequence diagram showed the wrong lock order and a `BOOKING_CONFLICT` code that does not exist.
+- **Round 2:**
+  - `ConstraintBackstopApiIT` spies on the repository to skip the pre-checks, so the database rejects the insert itself (vehicle, technician and bay constraints). The tests failed with 500 when the backstop was removed.
+  - Two **deterministic lock tests**:
+    - Test A: a JDBC transaction holds the dealership lock with an uncommitted booking. The waiting request must get the *second* technician and bay. With the lock removed, it gets 409.
+    - Test B: a JDBC transaction holds the vehicle lock. The request must wait on it. With the lock removed, it doesn't wait.
+  - Both were proven by mutation runs. `test-writer` caught a subtle point here: the JDBC holder must use `FOR NO KEY UPDATE`, not `FOR UPDATE`. Otherwise the insert's foreign-key check would wait as well, and test B would pass even without the vehicle lock.
+  - Two more races: partly overlapping slots at capacity 1, and back-to-back slots, where both bookings must succeed.
+- **Docs:**
+  - Design §5 rewritten: lock order, why no cycle is possible, READ COMMITTED, and the corrected sequence diagram. `BOOKING_CONFLICT` removed.
+  - CLAUDE.md Option A now records the vehicle lock.
+  - README: the concurrency rule moved from "planned" to built, and a Concurrency row was added to the tests table.
+  - `lock_timeout` and a 503 for lock or pool timeouts added to future work.
+- **Verification:** ran `./mvnw -B clean verify` myself twice: 55 unit and 147 integration tests, 0 failures. `test-writer` also ran `ConcurrentBookingIT` alone three times with no flakiness.
+
+### 2026-12-16 — Business clarification: guest online booking (design only)
+- **Phase:** Design
+- **Tool:** Claude Code (Claude Opus 5.5)
+- **Prompt:** while using the frontend harness, the user noticed that the customer and vehicle dropdowns show every customer and every car. They asked how a *new* customer would book, and said that booking online normally means filling in your own name, phone, email and car. They asked to discuss the business first and not implement anything. They also asked for the Scenario A brief to be saved so they do not have to repeat it each session.
+- **AI output and decisions, in order:**
+  1. Claude explained that the dropdowns are deliberate: the page is a test harness (rule 8), and listing every vehicle with its owner lets a tester trigger `VEHICLE_NOT_OWNED_BY_CUSTOMER`. It separated two actors, a service advisor (staff) and a customer booking online, and **recommended keeping the MVP on the staff channel**.
+  2. The brief was saved verbatim in `CLAUDE.md`, which every session loads.
+  3. **The user corrected Claude's reading.** "Replace manual booking systems" means customers can book online without phoning or visiting the dealership. Claude agreed that this is the more natural reading (the "Ownership" domain is the after-sale customer journey) and noted that the brief does not say "online" literally, so it is recorded as an explicit assumption.
+  4. The user decided: **guest booking** (contact details, no account), **match a returning customer by phone**, and **reject a plate owned by another customer with 422**, with no ownership transfer (the DMS/CRM owns that).
+  5. Claude flagged four gaps these decisions opened, each with a recommendation:
+     - A: read literally, the 422 rule would also reject a plate nobody owns, so a first-time customer could never book.
+     - B: phone numbers need one format (E.164), and existing records must not be overwritten.
+     - C: real email confirmation is out of scope.
+     - D: sequential appointment ids would let guests read or cancel strangers' bookings.
+  6. The user accepted all four, adding: update the system-boundary text (production integrates with the DMS/CRM, while the MVP may create customers and vehicles), store only a hash of the booking reference, never expose sequential ids publicly, and document rate limiting.
+- **Revisions made:** Claude's first recommendation (staff channel only, then "document DMS ownership" with no code) was the narrow reading of the brief. The user's reading was adopted instead.
+- **Outcome (docs only; no application code changed):** `docs/system-design.md` updated with a status banner saying guest booking is designed but not built:
+  - §1 scope and §2 assumptions: channel, customer identity, vehicle identity, records created during booking, confirmation, booking reference.
+  - §3: new system-boundary subsection.
+  - §4: ERD and a migration sketch (unique E.164 phone, unique normalised plate, email no longer unique, VIN nullable, reference hash, dealership country for phone parsing).
+  - §5: find-or-create with `INSERT … ON CONFLICT DO NOTHING` inside the booking transaction; lock order dealership → customer → vehicle.
+  - §6: new endpoints, request and confirmation examples, removed endpoints (`/appointments/{id}`, `/customers`), error messages that avoid leaking the reference or the other owner.
+  - §7: libphonenumber.
+  - §8: no phones, plates or references in logs.
+  - §10 split into 10.1 open risks (unverified phone, plate probing, no rate limiting, unrecoverable reference, reference in URL, public staff endpoints, worldwide plate uniqueness, data retention) and 10.2 future work.
+  - §11: planned tests.
+- **Verification:** design review only. Each decision in the doc was checked against the user's messages and the three brief requirements. The schema sketch was checked against `V1__init.sql` (for example the default constraint name `customer_email_key`), and the "today" notes against `AppointmentResponse` and `AppointmentController`. Not yet updated: README, `CLAUDE.md` "Decisions already made" (it still says customers are seeded and lists the id-based endpoints) and `docs/implementation-plan.md`; these are listed as open items.
+- **Caught in the consistency check:** Claude first labelled the new work "Phase 6", but `docs/implementation-plan.md` already uses Phase 6 for observability. Claude's first status banner also said cancel was built; it is Phase 5 and not built yet. Both were corrected: the work is now labelled "guest booking", and the banner states what exists today.
+
+### 2026-12-16 — Guest booking decisions applied to CLAUDE.md, README and implementation plan (docs only)
+- **Phase:** Design / Docs
+- **Tool:** Claude Code (Claude Opus 5.5)
+- **Prompt:** the user confirmed the remaining decisions and asked for `CLAUDE.md`, the README and the implementation plan to match `docs/system-design.md`, the source of truth, before any code is written:
+  - guest booking before cancel, with retrieval and cancel by booking reference only and no id-based cancel;
+  - libphonenumber with the dealership's country;
+  - required fields: name, phone, plate, make, model; optional: email, VIN;
+  - plate as the vehicle key, with its limits documented;
+  - a lost reference accepted as unrecoverable;
+  - demo phones and plates, plus four README test scenarios.
+- **Outcome:**
+  - `docs/system-design.md`:
+    - The status note names Phase 5 (guest booking) and Phase 6 (cancel by reference).
+    - New "Required fields" assumption. libphonenumber and the dealership's country are in the identity assumption.
+    - The migration sketch is now three files: `V2` adds the columns; the demo file `V2_1` back-fills them; `V2_2` makes them NOT NULL. Applied migrations are never edited.
+    - New order of checks: the phone check (400) runs after the dealership lookup, because it needs the dealership's country; START_IN_PAST and OUTSIDE_OPENING_HOURS run before finding or creating the customer.
+    - New risk row for personalised plates, plate transfers and plate reuse; SMS/email verification added to future work.
+    - Planned test classes named.
+  - `CLAUDE.md`:
+    - The design doc is declared the source of truth, with a current-state note.
+    - Rules 1, 3, 4, 6, 8 and 9 extended for guest booking.
+    - "Decisions already made" now records guest booking, the identity rules, the booking reference, migrations, the lock order dealership → customer → vehicle, the target API, data ownership and what is out of scope. The old scope line (id-based endpoints, "reference data is seeded") was removed.
+  - `docs/implementation-plan.md`:
+    - New Phase 5, guest booking: red tests (including moving the existing tests to the new contract), migrations, libphonenumber, the frontend form, the demo data table and a "done when".
+    - Cancel and availability became Phase 6 (by reference); observability Phase 7; packaging Phase 8.
+    - Traceability table updated.
+  - `README.md`:
+    - The overview says the online guest-booking design is approved but not built. The runnable id-based cURL example is kept and labelled as today's contract.
+    - New "Planned, not built yet" subsection: the rules, the order of checks, demo phones and plates, and the four scenarios (new customer, returning customer, another customer's plate, invalid phone) with request bodies marked "not run".
+    - The planned tests, the frontend change and a narrative bullet about this business clarification were added.
+- **Decisions made by Claude, to confirm:**
+  - make and model are required in every request, because the client cannot know whether a plate is new;
+  - phone and plate validation returns 400 after the dealership's 404, because it needs the dealership's country;
+  - rule 9 now lets planned, not-run examples appear only in the README's labelled "planned" part, so the user's request for example bookings does not break the "every command was run" rule.
+- **Verification:** grep across `CLAUDE.md`, README, plan and design doc for id-based endpoints, `customerId`, "seeded" customers, old phase numbers and "8 phases". Every remaining hit is either labelled as today's code or as removed in Phase 5. No file under `src/` and no `pom.xml` line was edited in this step. The `src/` and `pom.xml` changes `git status` shows are the uncommitted Phase 4 work, which were already there when the session started.
