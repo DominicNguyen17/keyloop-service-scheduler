@@ -22,6 +22,9 @@ import com.keyloop.scheduler.dealership.ServiceType;
 import com.keyloop.scheduler.dealership.ServiceTypeRepository;
 import com.keyloop.scheduler.dealership.TechnicianRepository;
 import lombok.RequiredArgsConstructor;
+import org.postgresql.util.PSQLException;
+import org.postgresql.util.ServerErrorMessage;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -35,6 +38,7 @@ import org.springframework.transaction.annotation.Transactional;
 public class BookingService {
 
 	private static final DateTimeFormatter HH_MM = DateTimeFormatter.ofPattern("HH:mm");
+	private static final String EXCLUSION_VIOLATION = "23P01";
 
 	private final AppointmentRepository appointments;
 	private final DealershipRepository dealerships;
@@ -45,14 +49,22 @@ public class BookingService {
 	private final ServiceBayRepository bays;
 	private final AppointmentMapper mapper;
 
-	/** Checks the rules in a fixed order (404, 422, 409), assigns resources and inserts a CONFIRMED appointment. */
+	/**
+	 * Checks the rules in a fixed order (404, 422, 409), assigns resources and inserts a CONFIRMED appointment.
+	 * Locks the dealership row, then the vehicle row, so concurrent bookings that could collide run one at a
+	 * time; always in that order and one row each, so the locks cannot form a cycle. Relies on READ COMMITTED:
+	 * statements after a lock wait see the winner's committed row (REPEATABLE READ would break the pre-checks).
+	 */
 	@Transactional
 	public AppointmentResponse book(BookAppointmentRequest request) {
-		Dealership dealership = found(dealerships.findById(request.dealershipId()), "Dealership", request.dealershipId());
+		// ponytail: per-dealership serialisation caps booking throughput at one dealership; upgrade path is the
+		// exclusion constraints alone plus a bounded retry on 23P01/40P01, without this lock (design §5).
+		Dealership dealership = found(dealerships.findByIdForUpdate(request.dealershipId()), "Dealership",
+				request.dealershipId());
 		ServiceType serviceType = found(serviceTypes.findById(request.serviceTypeId()), "Service type",
 				request.serviceTypeId());
 		Customer customer = found(customers.findById(request.customerId()), "Customer", request.customerId());
-		Vehicle vehicle = found(vehicles.findById(request.vehicleId()), "Vehicle", request.vehicleId());
+		Vehicle vehicle = found(vehicles.findByIdForUpdate(request.vehicleId()), "Vehicle", request.vehicleId());
 		Instant start = request.startTime();
 		Interval requested = new Interval(start, start.plus(Duration.ofMinutes(serviceType.getDurationMinutes())));
 
@@ -74,7 +86,12 @@ public class BookingService {
 		appointment.setStartTime(requested.start());
 		appointment.setEndTime(requested.end());
 		appointment.setStatus(AppointmentStatus.CONFIRMED);
-		return mapper.toResponse(appointments.saveAndFlush(appointment));
+		try {
+			return mapper.toResponse(appointments.saveAndFlush(appointment));
+		}
+		catch (DataIntegrityViolationException ex) {
+			throw asConflict(ex, dealership, vehicle, requested);
+		}
 	}
 
 	@Transactional(readOnly = true)
@@ -130,9 +147,7 @@ public class BookingService {
 
 	private void requireVehicleFree(Vehicle vehicle, Interval requested) {
 		if (appointments.existsConfirmedForVehicleOverlapping(vehicle.getId(), requested.start(), requested.end())) {
-			throw new ConflictException("VEHICLE_ALREADY_BOOKED",
-					"Vehicle with id %d already has a confirmed appointment overlapping the requested time"
-						.formatted(vehicle.getId()));
+			throw vehicleAlreadyBooked(vehicle);
 		}
 	}
 
@@ -141,13 +156,42 @@ public class BookingService {
 		List<BookedSlot> bookings = appointments.findConfirmedSlotsOverlapping(dealership.getId(), requested.start(),
 				requested.end());
 		return ResourceAllocator.allocate(requested, qualifiedTechnicianIds, bayIds, bookings)
-			.orElseThrow(() -> {
-				ZoneId zone = ZoneId.of(dealership.getTimeZone());
-				return new ConflictException("NO_CAPACITY",
-						"No qualified technician and service bay are both free from %s to %s (%s) on %s at dealership %d"
-							.formatted(localTime(requested.start(), zone), localTime(requested.end(), zone), zone,
-									requested.start().atZone(zone).toLocalDate(), dealership.getId()));
-			});
+			.orElseThrow(() -> noCapacity(dealership, requested));
+	}
+
+	/**
+	 * Backstop for a race the pre-checks missed: an exclusion-constraint violation becomes the same 409 the
+	 * pre-check would have given. Any other integrity violation is rethrown unchanged.
+	 */
+	private static RuntimeException asConflict(DataIntegrityViolationException ex, Dealership dealership,
+			Vehicle vehicle, Interval requested) {
+		if (ex.getMostSpecificCause() instanceof PSQLException psql
+				&& EXCLUSION_VIOLATION.equals(psql.getSQLState())) {
+			ServerErrorMessage error = psql.getServerErrorMessage();
+			String constraint = error == null ? null : error.getConstraint();
+			if ("appointment_vehicle_no_overlap".equals(constraint)) {
+				return vehicleAlreadyBooked(vehicle);
+			}
+			if ("appointment_technician_no_overlap".equals(constraint)
+					|| "appointment_bay_no_overlap".equals(constraint)) {
+				return noCapacity(dealership, requested);
+			}
+		}
+		return ex;
+	}
+
+	private static ConflictException vehicleAlreadyBooked(Vehicle vehicle) {
+		return new ConflictException("VEHICLE_ALREADY_BOOKED",
+				"Vehicle with id %d already has a confirmed appointment overlapping the requested time"
+					.formatted(vehicle.getId()));
+	}
+
+	private static ConflictException noCapacity(Dealership dealership, Interval requested) {
+		ZoneId zone = ZoneId.of(dealership.getTimeZone());
+		return new ConflictException("NO_CAPACITY",
+				"No qualified technician and service bay are both free from %s to %s (%s) on %s at dealership %d"
+					.formatted(localTime(requested.start(), zone), localTime(requested.end(), zone), zone,
+							requested.start().atZone(zone).toLocalDate(), dealership.getId()));
 	}
 
 	private static String localTime(Instant instant, ZoneId zone) {
