@@ -132,6 +132,7 @@ erDiagram
     timestamptz start_time
     timestamptz end_time
     varchar status
+    int version
     timestamptz created_at }
 ```
 

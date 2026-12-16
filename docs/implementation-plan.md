@@ -43,7 +43,7 @@ Tests and code come from different agents. That way the implementer cannot weake
 - **Green:**
   - `V1__init.sql`: tables, `btree_gist`, the three exclusion constraints, the check constraints, the composite foreign keys, and indexes. This includes the partial GiST index on `(dealership_id, tstzrange)`.
   - JPA entities with Lombok `@Getter/@Setter/@NoArgsConstructor` (no `@Data`), plus repositories.
-  - `V2__demo_data.sql`: two dealerships in different zones, bays, technicians with mixed skills, service types, customers and vehicles.
+  - `V1_1__demo_data.sql`: two dealerships in different zones, bays, technicians with mixed skills, service types, customers and vehicles.
 - **Done when:** the constraint tests are green and the app boots with `validate` passing.
 
 ## Phase 2: Pure allocation core

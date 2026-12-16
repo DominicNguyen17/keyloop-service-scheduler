@@ -133,3 +133,74 @@ Add one entry per meaningful interaction. Keep it honest: record what the AI got
   - Claude reran `./mvnw -B verify` independently: 6 tests, 0 failures, BUILD SUCCESS.
   - Reviewed the diff: processor order and the spring.factories key for Boot 4 (`org.springframework.boot.EnvironmentPostProcessor`).
   - `backend-developer` ran the packaged jar against compose Postgres; health, liveness and readiness all returned UP.
+
+### 2026-12-16 — Phase 1: schema, constraints and seed data (TDD + review)
+- **Phase:** Implementation
+- **Tool:** Claude Code (Claude Opus 5.5), with three agents: `test-writer` (red), `backend-developer` (green), `code-reviewer` (review)
+- **Prompt:** "Start Phase 1."
+  - `test-writer` was briefed to write `AppointmentConstraintIT` with plain JDBC that bypasses the app (rule 4), and `PersistenceMappingIT` for the entities and seed data.
+  - `backend-developer` was briefed to implement the V1 schema, the demo seed and the entities without editing tests.
+  - `code-reviewer` was briefed to review against design §4 and the CLAUDE.md rules.
+- **AI output:**
+  - **Red.** There were 17 constraint cases. All 17 failed with `relation "dealership" does not exist`, which is the intended reason. The mapping test failed to compile because the entities were missing. Each constraint test asserts the SQLSTATE and the constraint name, and only one resource is shared per test, so exactly one guard can fire.
+  - **Green.**
+    - `V1__init.sql` adds `btree_gist`, three partial exclusion constraints on `tstzrange(start, end, '[)')`, check constraints, composite FKs (technician and bay must belong to the dealership) and indexes.
+    - The demo seed sits in a separate Flyway location: London and Berlin, with mixed skills and no appointments.
+    - Entities use Lombok `@Getter/@Setter/@NoArgsConstructor` only.
+    - 29/29 tests passed on the first green run.
+- **Decision:** Revised after review. The review found no blockers. I applied these findings test-first:
+  - **Version collision.** The seed was `db/demo/V2__…`, and the next schema migration `V2` would have collided with it (Flyway versions are global across locations). Renamed it to `V1_1__demo_data.sql`.
+  - **Unnamed FKs.** The composite FKs had no names, so the tests asserted `null`. Named them and asserted the names; this went red with `appointment_technician_id_dealership_id_fkey`, then green.
+  - **Opening hours.** Added `ck_dealership_hours` (`opens_at < closes_at`). The new test went red first.
+  - **Speculative indexes (rule 5).** Removed three indexes no query uses yet: the dealership GiST, `customer_id,start_time`, and `vehicle.customer_id`. They will be added in Phase 3 alongside the query that needs them.
+  - **Seed ordering.** Added `ORDER BY` to the vehicle seed so ids are deterministic.
+  - **Setters.** Put `@Setter(AccessLevel.NONE)` on `id`, `version` and `createdAt`. A stray `setVersion` would silently defeat optimistic locking.
+  - **ER diagram.** Added the missing `version` column.
+- **Skipped findings:**
+  - Adding an inactive technician and a "service not offered" case to the seed. Tests build their own fixtures, so this was left out.
+  - Mapping the skills collection on `Technician`. Deferred to Phase 3, where it is first needed.
+- **Issue caught during verification:** after the rename, a plain `verify` failed with a duplicate key in `V2__demo_data.sql`. The stale copy in `target/classes` was still on the classpath, because Maven does not delete removed resources. `./mvnw clean verify` fixed it. Lesson: use `clean` after renaming migrations.
+- **Verification:**
+  - Ran `./mvnw -B clean verify` independently: 31 tests, 0 failures, BUILD SUCCESS.
+  - Read the schema and `Appointment` entity by hand.
+
+### 2026-12-16 — Data model review: customer_id on appointment
+- **Phase:** Design
+- **Tool:** Claude Code (Claude Opus 5.5)
+- **Prompt:** "Give me the data model diagram, I need to review again", then "Now we have customer_id in both table vehicle and appointment, and appointment also has vehicle_id. Why?"
+- **AI output:**
+  - Rendered the ER diagram from the actual `V1__init.sql`, with a table of DB-enforced rules and app-enforced rules.
+  - Explained that `appointment.customer_id` is a snapshot of who booked at that time, while `vehicle.customer_id` is the car's current owner. Without the snapshot, selling the car would rewrite service history.
+  - Offered three options:
+    - A: keep both IDs in the request, with an ownership check returning 422.
+    - B: derive the customer from the vehicle owner, but still store it.
+    - C: drop the column.
+- **Decision:** Accepted A (user: "keep the current design"). With no auth in scope, the ownership check is the only thing stopping a request from booking another customer's vehicle.
+- **Verification:** Diagram columns cross-checked against `V1__init.sql` after the Phase 1 review fixes.
+
+### 2026-12-16 — Phase 2: pure allocation core (TDD + review)
+- **Phase:** Implementation
+- **Tool:** Claude Code (Claude Opus 5.5), with `test-writer` (red), `backend-developer` (green) and `code-reviewer` agents
+- **Prompt:** "Keep the current design, start Phase 2". Claude gave both agents the exact API, so tests and code would match:
+  - `Interval`, `OpeningHours`, `BookedSlot`, `Allocation`
+  - `ResourceAllocator.allocate` / `freeSlots`
+- **AI output:**
+  - **Red:** 52 plain-JUnit tests covering:
+    - overlap shapes in both directions
+    - opening hours, including a DST pair: the same UTC slot is inside hours on 30 Mar and outside on 27 Mar
+    - lowest-id selection, with ids passed unsorted
+    - unqualified technicians never being chosen
+    - free-slot generation
+  - **Red evidence:** the build first failed only on the missing types. Then, against throwaway stubs, 37 of 52 tests failed on assertions; the 15 that passed are the negative cases. The agent also deleted the stubs' compiled classes from `target/`, so stale classes could not hide the red.
+  - **Green:** pure Java with no Spring/JPA/Lombok. 52/52 tests passed on the first run.
+- **Decision:** Revised after review (no blockers).
+  - **Infinite loop:** `freeSlots(step <= 0)` never terminated. Claude spotted it while reading the code, and the reviewer independently flagged it too. Fixed the lazy way: the step is fixed at 15 min by the design, so the parameter became a constant `SLOT_STEP`. That removes the whole class of bad input.
+  - **Test blind spot:** technician ids (1–3) and bay ids (10+) never collided, so an allocator that matched bookings on *either* id would still pass. In the real DB both start at 1. Added `bookingOfTechnicianDoesNotBlockBayWithTheSameId`.
+  - **Weak test:** `returnsSlotsInChronologicalOrder` proved nothing, because the booking had no effect. Replaced it with an exact `containsExactly(08:00, 08:15, … 09:00)`.
+  - **DST coverage:** added a `freeSlots` DST test for 29 Mar (first slot 07:00Z) and 25 Oct (08:00Z), which is the case Phase 5 availability will hit.
+  - **Formatting:** converted the three test files from 4 spaces to tabs, to match the codebase.
+  - **Skipped:** sharing test helpers between test classes (optional; duplication is small).
+  - **Noted for Phase 3:** `BookedSlot` has no vehicle. A same-vehicle double booking is caught by the DB constraint, which Phase 3 must test explicitly (409 `VEHICLE_ALREADY_BOOKED`).
+- **Verification:**
+  - Removing `step` made the tests fail to compile first (red), and the constant made them green.
+  - `./mvnw -B clean verify`: 55 unit and 31 integration tests, 0 failures, BUILD SUCCESS.
