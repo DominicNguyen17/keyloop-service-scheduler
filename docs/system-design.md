@@ -500,6 +500,7 @@ These come with guest booking. Each one is accepted on purpose and has a planned
 - Slot holds: a `HELD` status with a TTL, for "reserve, then confirm" flows.
 - Assigning the least-loaded technician instead of the lowest id.
 - A `lock_timeout` on booking transactions, and a 503 for lock or connection-pool timeouts. Today a transaction stuck holding a dealership lock would block that dealership's bookings until it ends, and enough of them could take all pooled connections. Lock timeouts and deadlocks currently surface as a generic 500.
+- **A load (stress) test, after the MVP.** The suite proves correctness under contention (`ConcurrentBookingIT`: 20 simultaneous requests per scenario), not capacity. A small k6 or Gatling script, run by hand against the running app and kept out of `./mvnw verify`, should measure bookings per second and latency at one dealership and across dealerships, find where the per-dealership lock and the connection pool start to queue, and confirm no 500s under sustained load. Its results would decide whether the retry-based design in §5 is needed.
 
 ## 11. Testing strategy
 
