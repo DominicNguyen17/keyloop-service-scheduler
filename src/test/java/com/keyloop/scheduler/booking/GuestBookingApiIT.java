@@ -1044,6 +1044,42 @@ class GuestBookingApiIT {
 		result.andExpectAll(problem(HttpStatus.NOT_FOUND, "NOT_FOUND", NO_MATCH));
 	}
 
+	// ── round 2: start-time range, malformed sections ──────────────────────
+
+	@Test
+	void shouldReturn400AndWriteNothingWhenStartTimeIsBeyondYear9999() throws Exception {
+		// When — a valid Instant that PostgreSQL's timestamptz cannot store
+		ResultActions result = post(ANA.json(london, oilChange, "+300000-01-01T09:00:00Z"));
+
+		// Then — a field error, and no customer or vehicle row for the new guest
+		result.andExpectAll(invalidField("startTime",
+				"must be between 0001-01-01T00:00:00Z and 9999-12-31T23:59:59Z"));
+		assertNoNewCustomerOrVehicle();
+	}
+
+	@Test
+	void shouldKeepTheStartInPastAnswerForAStartBeforeYearOne() throws Exception {
+		// When — pin: the past check answers before any range check
+		ResultActions result = post(ANA.json(london, oilChange, "-5000-01-01T09:00:00Z"));
+
+		// Then
+		result.andExpectAll(problem(HttpStatus.UNPROCESSABLE_CONTENT, "START_IN_PAST",
+				"Requested start time -5000-01-01T09:00:00Z is in the past"));
+	}
+
+	@Test
+	void shouldReturn400WhenCustomerIsNotAnObject() throws Exception {
+		// Given
+		Map<String, Object> request = ANA.request(london, oilChange, START);
+		request.put("customer", "x");
+
+		// When
+		ResultActions result = post(Guest.toJson(request));
+
+		// Then — the fallback message for a field whose type has no specific format
+		result.andExpectAll(invalidField("customer", "has an invalid value"));
+	}
+
 	// ── no other customer's data, no internal ids ──────────────────────────
 
 	@Test

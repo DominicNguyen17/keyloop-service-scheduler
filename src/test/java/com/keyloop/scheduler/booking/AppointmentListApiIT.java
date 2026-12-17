@@ -254,6 +254,17 @@ class AppointmentListApiIT {
 		result.andExpectAll(invalidField("date", "must be a date in ISO format, e.g. 2099-01-05"));
 	}
 
+	/** The query parameter as received (MockMvc does not URL-decode params, so {@code +} is literal here). */
+	@ParameterizedTest(name = "date {0}")
+	@ValueSource(strings = { "+999999999-12-31", "+300000-01-01", "-5000-01-01", "0000-01-01" })
+	void shouldReturn400WhenDateIsOutsideYearsOneTo9999(String date) throws Exception {
+		// When
+		ResultActions result = list(london, date);
+
+		// Then — never a 500 from date arithmetic or a timestamptz overflow
+		result.andExpectAll(invalidField("date", "must be between 0001-01-01 and 9999-12-31"));
+	}
+
 	@ParameterizedTest(name = "dealershipId {0}")
 	@ValueSource(strings = { "abc", "1.9", "99999999999999999999" })
 	void shouldReturn400WhenDealershipIdIsNotAWholeNumber(String dealershipId) throws Exception {

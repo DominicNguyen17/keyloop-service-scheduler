@@ -2,7 +2,7 @@
 
 The build follows `CLAUDE.md` (rules 1–9) and `docs/system-design.md`, which is the source of truth for the design. Every phase is **test-driven**.
 
-**Status (2026-12-16):** Phases 0–5 are built. Guest booking was approved after Phase 4, so it was inserted as **Phase 5**, before cancel. Cancel and availability moved to Phase 6, and cancel is built by booking reference only. Observability and packaging moved to Phases 7 and 8.
+**Status (2026-12-17):** Phases 0–6 are built. Guest booking was approved after Phase 4, so it was inserted as **Phase 5**, before cancel. Cancel and availability moved to Phase 6, and cancel is built by booking reference only. Observability and packaging moved to Phases 7 and 8.
 
 ## How every phase runs (TDD loop)
 
@@ -185,7 +185,7 @@ Tests and code come from different agents. That way the implementer cannot weake
     - a missing `date` gives 400.
     - Carried over from Phase 3 (rule 7, branches with no test yet): a missing or malformed query parameter (e.g. `date=abc`) gives 400 `VALIDATION_FAILED` naming the parameter, which covers the `has an invalid value` / framework-400 fallbacks in `ApiExceptionHandler`.
 - **Green:**
-  - `cancel(reference)` as one `@Transactional` method that looks the appointment up by the reference's hash, with `@Version` on `Appointment`. It takes no locks, or keeps the dealership → customer → vehicle order.
+  - `cancel(reference)` as one `@Transactional` method that loads the appointment by the reference's hash with a row lock (`PESSIMISTIC_WRITE`), so two concurrent cancels serialise and the second gets 409. It locks nothing else, so it cannot form a cycle with a booking. An appointment that has already started gives 422 `APPOINTMENT_ALREADY_STARTED`.
   - `AvailabilityController` and a service method that reuses `ResourceAllocator.freeSlots`.
   - Frontend harness: a Cancel button in the "manage booking" box.
 - **Done when:** the tests are green, and README and design doc list cancel and availability as built.

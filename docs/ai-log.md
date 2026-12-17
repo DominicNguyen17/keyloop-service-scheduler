@@ -435,3 +435,32 @@ Add one entry per meaningful interaction. Keep it honest: record what the AI got
   - Design doc: §5 rewritten as the single built flow (with the two-stage 400 and the reason the VIN inference holds); §2 and §6 updated with the new rules and messages; §10.1 VIN probing; the "not built" labels removed.
   - README: guest booking moved into Build/run/test (verified cURL and scenarios a–d, demo data, endpoints), Business rules, Tests and Harness, plus two Verification examples.
   - `CLAUDE.md`: the current-state line and decisions updated. Plan: status set to Phases 0–5 built.
+
+### 2026-12-17 — Phase 6: cancel by booking reference, and availability
+- **Phase:** Implementation
+- **Tool:** Claude Code (Claude Opus 5.5), with `test-writer` (red, two rounds), `backend-developer` (green, two rounds), and `code-reviewer` and `qa-subagent` in parallel
+- **Prompt:** "Start Phase 6".
+- **Contract first (Claude):** the design doc already defined cancel and the availability endpoint. Claude added three decisions it judged the user would not need to weigh in on, and recorded them in §2, §5 and §6 before any test:
+  - Cancel locks the appointment row (`PESSIMISTIC_WRITE`) instead of using `@Version`. A second concurrent cancel then waits and gets the normal 409, with no optimistic-lock exception to map, and no migration is needed.
+  - An appointment that has already started cannot be cancelled: 422 `APPOINTMENT_ALREADY_STARTED`, so a past record is never rewritten.
+  - Availability for a service nobody there can do gives 422 `SERVICE_NOT_OFFERED`, as booking does.
+- **Red (round 1):** `CancelAppointmentApiIT`, `AvailabilityApiIT` and two cancel races in `ConcurrentBookingIT`: 58 tests, all failing on the missing endpoints (0 errors). Claude checked the failure reasons in the log and that `src/main` was untouched.
+- **Green (round 1):** `BookingService.cancel` and `availability` (reusing the pure `ResourceAllocator.freeSlots`), `AvailabilityController`, and a Cancel button and Free times list in the harness. 97 unit + 363 IT green; Claude's independent build agreed, and SHA-1 fingerprints showed no test file changed.
+- **Reviews:** no logic bug in cancel or availability. Findings:
+  - **A 500 from extreme dates:** `date=+999999999-12-31` overflows `plusDays`, and `+300000-01-01` is outside PostgreSQL's `timestamptz`. The same happened in the day view and for a booking `startTime`.
+  - **The booking reference was repeated** in the 405/404 "method not supported" / "no endpoint" details, e.g. `GET …/{ref}/cancel`.
+  - **The lock scope depended on Hibernate:** the cancel's locking query also fetched three associations; only Hibernate's `FOR NO KEY UPDATE OF a1_0` kept the lock on one row.
+  - **A wrong sentence in the design doc** said a booking waits for an uncommitted cancel. Under READ COMMITTED the pre-check sees the committed row and answers 409 at once.
+  - **Smaller items:** untested contract sentences (empty list for a full day or no active bay, a far-offset zone, a booking from the previous local day, every listed slot being bookable), odd references, a time-of-day flake in one test, a hand-written DTO mapping (rule 2), and harness polish.
+- **Decisions (Claude):** dates and start times are limited to years 0001–9999 (400). The first path segment after `/appointments/` is masked as `{reference}` in every such detail; the test-writer updated the one existing pin (`DELETE /appointments/1`). An injectable `Clock` was declined as more machinery than the one flaky test needed; a tolerance fixed that test instead.
+- **Red/green (round 2):** 12 new failing runs plus the updated pin. The rest passed straight away and stay as pins, including three deterministic lock tests:
+  - a cancel is not blocked by a booking's dealership and vehicle locks;
+  - a second cancel waits behind an uncommitted one and gets 409;
+  - a booking does not wait on an uncommitted cancel.
+
+  Green added `SupportedYears` (Bean Validation), the masked path, the `dealershipId` path name, a MapStruct `toAvailability`, removed the fetch from the locking query, and fixed the harness. No test changed (fingerprints).
+- **Gate (Claude):**
+  - `./mvnw -B clean verify` twice: 97 unit + 394 IT, 0 failures, no `40P01`.
+  - On a throwaway database: availability (39 slots), booking, cancel (200), cancelling again (409), rebooking the slot (201), the 405 with the masked path, the 400 for a year-300000 date, and a past date (empty list). Availability and cancel were also run from PowerShell.
+  - In the browser harness: Free times → pick 10:00 → Book → Cancel showed CANCELLED.
+- **Docs:** the design doc is marked Phase 6 built, with the new rules, messages, lock reasoning and test table; README sections for cancel and availability use the examples as run; the `CLAUDE.md` current state and the plan status are updated.

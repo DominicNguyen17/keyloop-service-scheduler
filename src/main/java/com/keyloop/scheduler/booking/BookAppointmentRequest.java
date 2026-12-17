@@ -17,7 +17,7 @@ import jakarta.validation.constraints.Size;
 public record BookAppointmentRequest(
 		@NotNull Long dealershipId,
 		@NotNull Long serviceTypeId,
-		@NotNull @WholeMinute Instant startTime,
+		@NotNull @WholeMinute @SupportedYears(message = SupportedYears.INSTANT_MESSAGE) Instant startTime,
 		@NotNull @Valid CustomerDetails customer,
 		@NotNull @Valid VehicleDetails vehicle) {
 

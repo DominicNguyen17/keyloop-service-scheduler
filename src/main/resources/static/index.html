@@ -63,6 +63,8 @@
   .log li { padding: 4px 6px; border-radius: 5px; cursor: pointer; display: flex; gap: 8px; }
   .log li:hover { background: var(--bg); }
   .empty { color: var(--muted); font-size: 13px; padding: 12px 0; }
+  .slots { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+  .slots button { padding: 3px 7px; font-size: 12px; }
 </style>
 </head>
 <body>
@@ -104,8 +106,10 @@
         <div class="row">
           <div><label for="date">Date</label><input id="date" type="date" required></div>
           <div><label for="time">Start (dealership local)</label><input id="time" type="time" value="09:00" required></div>
+          <div style="flex:0"><button type="button" class="secondary" id="free-btn">Free times</button></div>
         </div>
         <div class="hint" id="utc-hint"></div>
+        <div id="free-times" class="slots"></div>
 
         <div class="row" style="margin-top:14px"><button type="submit" id="book-btn">Book</button></div>
       </form>
@@ -121,6 +125,7 @@
       <form id="lookup-form" class="row">
         <div><label for="lookup-reference">Booking reference</label><input id="lookup-reference" autocomplete="off" required></div>
         <div style="flex:0"><button type="submit" class="secondary">Get</button></div>
+        <div style="flex:0"><button type="button" class="secondary" id="cancel-btn">Cancel</button></div>
       </form>
     </section>
   </div>
@@ -290,6 +295,28 @@ $('lookup-form').addEventListener('submit', async (event) => {
   showConfirmation(await api('GET', '/api/v1/appointments/' + encodeURIComponent($('lookup-reference').value.trim())));
 });
 
+$('cancel-btn').addEventListener('click', async () => {
+  if (!$('lookup-form').reportValidity()) return;
+  const reference = encodeURIComponent($('lookup-reference').value.trim());
+  showConfirmation(await api('POST', `/api/v1/appointments/${reference}/cancel`));
+  loadSchedule();
+});
+
+/** Lists the API's free start times in the dealership's local time; clicking one fills the start field. */
+$('free-btn').addEventListener('click', async () => {
+  const d = currentDealership();
+  if (!d || !$('date').value) return;
+  const r = await api('GET', `/api/v1/dealerships/${d.id}/availability?serviceTypeId=${$('service-type').value}&date=${$('date').value}`);
+  if (r.status !== 200) {
+    $('free-times').replaceChildren(r.data && r.data.detail ? r.data.detail : JSON.stringify(r.data));
+    return;
+  }
+  $('free-times').replaceChildren(...(r.data.slots.length === 0 ? ['No free times.'] : r.data.slots.map((slot) => {
+    const time = hhmm(localMinutes(slot.startTime, r.data.timeZone));
+    return el('button', { type: 'button', class: 'secondary', onclick: () => { $('time').value = time; updateHints(); } }, time);
+  })));
+});
+
 /** The input's text as typed, or null when empty. */
 const field = (id) => $(id).value === '' ? null : $(id).value;
 
@@ -377,6 +404,7 @@ function renderSchedule(d, date, appointments) {
 // ---- Wiring ----
 
 ['dealership', 'date'].forEach((id) => $(id).addEventListener('change', () => { updateHints(); loadSchedule(); }));
+['dealership', 'service-type', 'date'].forEach((id) => $(id).addEventListener('change', () => $('free-times').replaceChildren()));
 $('time').addEventListener('input', updateHints);
 $('refresh-btn').addEventListener('click', () => loadSchedule());
 

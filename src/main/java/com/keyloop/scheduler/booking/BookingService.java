@@ -106,12 +106,57 @@ public class BookingService {
 		}
 	}
 
-	/** The confirmation for a booking reference; the 404 never echoes the reference. */
+	/** The confirmation for a booking reference. */
 	@Transactional(readOnly = true)
 	public BookingConfirmation get(String bookingReference) {
 		return appointments.findByBookingReferenceHash(BookingReference.hashOf(bookingReference))
 			.map(appointment -> mapper.toConfirmation(appointment, bookingReference))
-			.orElseThrow(() -> new NotFoundException("No appointment matches this booking reference"));
+			.orElseThrow(BookingService::noMatchingReference);
+	}
+
+	/**
+	 * Cancels a CONFIRMED appointment that has not started, checked in this order: 404, 409 {@code INVALID_STATE},
+	 * 422 {@code APPOINTMENT_ALREADY_STARTED}. Locks only the appointment row and waits on nothing else while holding
+	 * it, so it cannot form a lock cycle with a booking; concurrent cancels queue on the lock and the second one sees
+	 * CANCELLED.
+	 */
+	@Transactional
+	public BookingConfirmation cancel(String bookingReference) {
+		Appointment appointment = appointments
+			.findByBookingReferenceHashForUpdate(BookingReference.hashOf(bookingReference))
+			.orElseThrow(BookingService::noMatchingReference);
+		if (appointment.getStatus() != AppointmentStatus.CONFIRMED) {
+			throw new ConflictException("INVALID_STATE", "This appointment is already " + appointment.getStatus());
+		}
+		if (!appointment.getStartTime().isAfter(Instant.now())) {
+			ZoneId zone = ZoneId.of(appointment.getDealership().getTimeZone());
+			throw new BusinessRuleException("APPOINTMENT_ALREADY_STARTED",
+					"This appointment started at %s (%s) on %s and can no longer be cancelled".formatted(
+							localTime(appointment.getStartTime(), zone), zone,
+							appointment.getStartTime().atZone(zone).toLocalDate()));
+		}
+		appointment.setStatus(AppointmentStatus.CANCELLED);
+		return mapper.toConfirmation(appointment, bookingReference);
+	}
+
+	/**
+	 * Free start times for the service on the dealership's local {@code date}, by the same rules as booking minus
+	 * the vehicle. Advisory and lock-free: {@link #book} stays the authority.
+	 */
+	@Transactional(readOnly = true)
+	public AvailabilityResponse availability(long dealershipId, long serviceTypeId, LocalDate date) {
+		Dealership dealership = found(dealerships.findById(dealershipId), "Dealership", dealershipId);
+		ServiceType serviceType = found(serviceTypes.findById(serviceTypeId), "Service type", serviceTypeId);
+		List<Long> qualifiedTechnicianIds = technicians.findQualifiedActiveIds(dealershipId, serviceTypeId);
+		requireOffered(qualifiedTechnicianIds, dealership, serviceType);
+		ZoneId zone = ZoneId.of(dealership.getTimeZone());
+		List<BookedSlot> bookings = appointments.findConfirmedSlotsOverlapping(dealershipId,
+				date.atStartOfDay(zone).toInstant(), date.plusDays(1).atStartOfDay(zone).toInstant());
+		List<Interval> slots = ResourceAllocator.freeSlots(date,
+				new OpeningHours(zone, dealership.getOpensAt(), dealership.getClosesAt()),
+				Duration.ofMinutes(serviceType.getDurationMinutes()), Instant.now(), qualifiedTechnicianIds,
+				bays.findActiveIds(dealershipId), bookings);
+		return mapper.toAvailability(dealership, serviceType, date, slots);
 	}
 
 	/** Every appointment, of any status, that starts on {@code date} in the dealership's time zone. */
@@ -179,6 +224,11 @@ public class BookingService {
 				.formatted(vehicle.getRegistration()));
 		}
 		return vehicle;
+	}
+
+	/** Never echoes the reference. */
+	private static NotFoundException noMatchingReference() {
+		return new NotFoundException("No appointment matches this booking reference");
 	}
 
 	private static <T> T found(Optional<T> entity, String resource, long id) {

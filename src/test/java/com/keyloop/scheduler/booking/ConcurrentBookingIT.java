@@ -5,6 +5,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Duration;
@@ -12,6 +13,7 @@ import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -390,6 +392,74 @@ class ConcurrentBookingIT {
 			.isEqualTo(REQUESTS);
 	}
 
+	// ── cancel races (Phase 6) ─────────────────────────────────────────────
+
+	@RepeatedTest(5)
+	void shouldCancelExactlyOnceWhenTwentyCancelsOfOneReferenceRace() throws Exception {
+		// Given — one confirmed appointment
+		long dealership = fixtureDealership("IT API Race Cancel Twice");
+		fixtureBay(dealership, "IT API Bay 1");
+		fixtureTechnician(dealership, "IT API Tech 1");
+		Booking booked = newCustomerBooking(dealership, 0);
+		String reference = bookCreated(booked);
+		List<Callable<Outcome>> cancels = new ArrayList<>();
+		for (int i = 0; i < REQUESTS; i++) {
+			cancels.add(() -> cancel(booked, reference));
+		}
+
+		// When
+		List<Outcome> outcomes = raceAll(cancels);
+
+		// Then — one 200, every other cancel a clean 409 INVALID_STATE, no 500; the row is CANCELLED
+		assertThat(statusCounts(outcomes)).containsExactlyInAnyOrderEntriesOf(Map.of(200, 1L, 409, 19L));
+		assertRejections(outcomes, 409, "INVALID_STATE", ignored -> "This appointment is already CANCELLED");
+		assertThat(statusOf(reference)).isEqualTo("CANCELLED");
+		assertThat(id("SELECT count(*) FROM appointment")).isEqualTo(1);
+	}
+
+	@RepeatedTest(5)
+	void shouldNeverDoubleBookFreedResourcesWhenCancelRacesTwentyBookingsForTheSlot() throws Exception {
+		// Given — capacity one, already taken at 09:00; twenty new guests want the same slot
+		long dealership = fixtureDealership("IT API Race Cancel Rebook");
+		fixtureBay(dealership, "IT API Bay 1");
+		fixtureTechnician(dealership, "IT API Tech 1");
+		Booking booked = newCustomerBooking(dealership, 0);
+		String reference = bookCreated(booked);
+		List<Callable<Outcome>> requests = new ArrayList<>();
+		for (int i = 1; i <= REQUESTS; i++) {
+			Booking booking = newCustomerBooking(dealership, i);
+			requests.add(() -> send(booking));
+		}
+		requests.add(() -> cancel(booked, reference)); // last, so outcomes.get(REQUESTS) is the cancel
+
+		// When — the cancel and the bookings are released together
+		List<Outcome> outcomes = raceAll(requests);
+
+		// Then — the cancel succeeds whatever the interleaving
+		Outcome cancelled = outcomes.get(REQUESTS);
+		assertThat(cancelled.status()).as(cancelled.body()).isEqualTo(200);
+		assertThat(statusOf(reference)).isEqualTo("CANCELLED");
+
+		// Then — every booking is a 201 or a clean 409 NO_CAPACITY, never a 500
+		List<Outcome> bookings = outcomes.subList(0, REQUESTS);
+		assertThat(bookings).allSatisfy(outcome -> assertThat(outcome.status()).as(outcome.body()).isIn(201, 409));
+		assertConflicts(bookings, "NO_CAPACITY", ConcurrentBookingIT::noCapacityDetail);
+
+		// Then — at most one new confirmed appointment took the freed pair, and the DB agrees with the 201s
+		long created = statusCounts(bookings).getOrDefault(201, 0L);
+		assertThat(created).isLessThanOrEqualTo(1);
+		assertThat(confirmedRows(dealership)).hasSize((int) created);
+		assertThat(overlappingConfirmedPairs()).as("confirmed appointments sharing a technician or bay").isZero();
+
+		// Then — if every booking lost to the not-yet-committed cancel, the slot is free now
+		if (created == 0) {
+			Outcome fresh = send(newCustomerBooking(dealership, REQUESTS + 1));
+			assertThat(fresh.status()).as("fresh booking after the race: %s", fresh.body()).isEqualTo(201);
+		}
+		assertThat(confirmedRows(dealership)).as("confirmed appointments on the freed pair").hasSize(1);
+		assertThat(overlappingConfirmedPairs()).isZero();
+	}
+
 	// ── deterministic lock tests ───────────────────────────────────────────
 	// A race cannot prove the locks are needed: without them the 23P01 backstop returns the same 409. These
 	// tests hold the row lock from a plain JDBC transaction instead. The holder uses FOR NO KEY UPDATE: it
@@ -469,6 +539,99 @@ class ConcurrentBookingIT {
 		}
 	}
 
+	// ── cancel and the locks (Phase 6, round 2) ────────────────────────────
+
+	@Test
+	void shouldCancelWithoutWaitingForTheBookingLocksOnDealershipAndVehicle() throws Exception {
+		// Given — a confirmed appointment; a concurrent booking transaction holds its dealership and vehicle rows
+		long dealership = fixtureDealership("IT API Lock Cancel Free");
+		fixtureBay(dealership, "IT API Bay 1");
+		fixtureTechnician(dealership, "IT API Tech 1");
+		Booking booked = newCustomerBooking(dealership, 0);
+		String reference = bookCreated(booked);
+		try (Connection holder = dataSource.getConnection()) {
+			holder.setAutoCommit(false);
+			try {
+				lockRow(holder, "dealership", dealership);
+				lockRow(holder, "vehicle", vehicleId(booked.plate()));
+
+				// When
+				Outcome outcome = cancelAsync(booked, reference).get(5, TimeUnit.SECONDS);
+
+				// Then — answered while the holder still holds both locks
+				assertThat(outcome.status()).as(outcome.body()).isEqualTo(200);
+				assertThat(JsonPath.<String>read(outcome.body(), "$.status")).isEqualTo("CANCELLED");
+			}
+			finally {
+				holder.rollback();
+			}
+		}
+		assertThat(statusOf(reference)).isEqualTo("CANCELLED");
+	}
+
+	@Test
+	void shouldSerialiseACancelBehindAnUncommittedCancelOfTheSameAppointment() throws Exception {
+		// Given — a concurrent transaction has cancelled the appointment but not committed
+		long dealership = fixtureDealership("IT API Lock Cancel Twice");
+		fixtureBay(dealership, "IT API Bay 1");
+		fixtureTechnician(dealership, "IT API Tech 1");
+		Booking booked = newCustomerBooking(dealership, 0);
+		String reference = bookCreated(booked);
+		try (Connection holder = dataSource.getConnection()) {
+			holder.setAutoCommit(false);
+			try {
+				int holderPid = cancelUncommitted(holder, reference);
+
+				// When
+				CompletableFuture<Outcome> response = cancelAsync(booked, reference);
+
+				// Then — it waits on the row, then sees the committed CANCELLED
+				assertThat(awaitBlockedBy(holderPid, response)).as("cancel waits on the appointment row").isTrue();
+				holder.commit();
+				Outcome outcome = response.get(30, TimeUnit.SECONDS);
+				assertThat(outcome.status()).as(outcome.body()).isEqualTo(409);
+				assertThat(JsonPath.<String>read(outcome.body(), "$.code")).isEqualTo("INVALID_STATE");
+				assertThat(JsonPath.<String>read(outcome.body(), "$.detail"))
+					.isEqualTo("This appointment is already CANCELLED");
+			}
+			finally {
+				holder.rollback();
+			}
+		}
+		assertThat(id("SELECT version FROM appointment WHERE " + Guest.BY_REFERENCE, reference))
+			.as("only the holder's update").isEqualTo(1);
+	}
+
+	@Test
+	void shouldRejectBookingWithoutWaitingWhenTheOccupyingAppointmentIsCancelledButNotCommitted() throws Exception {
+		// Given — capacity one, full at 09:00; a concurrent transaction has cancelled the occupant, uncommitted
+		long dealership = fixtureDealership("IT API Lock Cancel Uncommitted");
+		fixtureBay(dealership, "IT API Bay 1");
+		fixtureTechnician(dealership, "IT API Tech 1");
+		Booking occupant = newCustomerBooking(dealership, 0);
+		String reference = bookCreated(occupant);
+		Booking booking = newCustomerBooking(dealership, 1);
+		try (Connection holder = dataSource.getConnection()) {
+			holder.setAutoCommit(false);
+			try {
+				cancelUncommitted(holder, reference);
+
+				// When
+				Outcome outcome = sendAsync(booking).get(5, TimeUnit.SECONDS);
+
+				// Then — READ COMMITTED: the booking still sees the committed CONFIRMED row and does not block on it
+				assertThat(outcome.status()).as(outcome.body()).isEqualTo(409);
+				assertThat(JsonPath.<String>read(outcome.body(), "$.code")).isEqualTo("NO_CAPACITY");
+				assertThat(JsonPath.<String>read(outcome.body(), "$.detail")).isEqualTo(noCapacityDetail(booking));
+			}
+			finally {
+				holder.rollback();
+			}
+		}
+		assertThat(statusOf(reference)).isEqualTo("CONFIRMED");
+		assertThat(confirmedRows(dealership)).hasSize(1);
+	}
+
 	// ── race harness ───────────────────────────────────────────────────────
 
 	/** One OIL_CHANGE starting at {@code start} (UTC) on {@link #DAY} for a guest's phone and plate, sent by one thread. */
@@ -492,16 +655,21 @@ class ConcurrentBookingIT {
 	 * latch, so all requests are released at the same instant.
 	 */
 	private List<Outcome> race(List<Booking> bookings) throws Exception {
-		CountDownLatch ready = new CountDownLatch(bookings.size());
+		return raceAll(bookings.stream().<Callable<Outcome>>map(booking -> () -> send(booking)).toList());
+	}
+
+	/** Same latch release for any mix of requests (bookings and cancels); outcomes in the order of {@code requests}. */
+	private List<Outcome> raceAll(List<Callable<Outcome>> requests) throws Exception {
+		CountDownLatch ready = new CountDownLatch(requests.size());
 		CountDownLatch start = new CountDownLatch(1);
-		ExecutorService executor = Executors.newFixedThreadPool(bookings.size());
+		ExecutorService executor = Executors.newFixedThreadPool(requests.size());
 		try {
 			List<Future<Outcome>> futures = new ArrayList<>();
-			for (Booking booking : bookings) {
+			for (Callable<Outcome> request : requests) {
 				futures.add(executor.submit(() -> {
 					ready.countDown();
 					start.await();
-					return send(booking);
+					return request.call();
 				}));
 			}
 			assertThat(ready.await(10, TimeUnit.SECONDS)).as("all threads ready").isTrue();
@@ -532,6 +700,56 @@ class ConcurrentBookingIT {
 			.build();
 		return HTTP.sendAsync(request, HttpResponse.BodyHandlers.ofString())
 			.thenApply(response -> new Outcome(booking, response.statusCode(), response.body()));
+	}
+
+	/** {@code POST /appointments/{reference}/cancel}, no body; the outcome carries the booking that was cancelled. */
+	private Outcome cancel(Booking booked, String reference) throws Exception {
+		return cancelAsync(booked, reference).get(60, TimeUnit.SECONDS);
+	}
+
+	private CompletableFuture<Outcome> cancelAsync(Booking booked, String reference) {
+		HttpRequest request = HttpRequest
+			.newBuilder(URI.create("http://localhost:" + port + "/api/v1/appointments/" + reference + "/cancel"))
+			.timeout(Duration.ofSeconds(60))
+			.POST(HttpRequest.BodyPublishers.noBody())
+			.build();
+		return HTTP.sendAsync(request, HttpResponse.BodyHandlers.ofString())
+			.thenApply(response -> new Outcome(booked, response.statusCode(), response.body()));
+	}
+
+	/** In {@code holder}'s open transaction, cancels the appointment like a concurrent request; returns its pid. */
+	private static int cancelUncommitted(Connection holder, String reference) throws Exception {
+		try (PreparedStatement update = holder.prepareStatement(
+				"UPDATE appointment SET status = 'CANCELLED', version = version + 1 WHERE " + Guest.BY_REFERENCE)) {
+			update.setString(1, reference);
+			assertThat(update.executeUpdate()).isEqualTo(1);
+		}
+		try (Statement statement = holder.createStatement(); ResultSet pid = statement.executeQuery("SELECT pg_backend_pid()")) {
+			pid.next();
+			return pid.getInt(1);
+		}
+	}
+
+	/** Books sequentially, expects 201 and returns the booking reference. */
+	private String bookCreated(Booking booking) throws Exception {
+		Outcome outcome = send(booking);
+		assertThat(outcome.status()).as(outcome.body()).isEqualTo(201);
+		return JsonPath.read(outcome.body(), "$.bookingReference");
+	}
+
+	private String statusOf(String reference) {
+		return jdbc.queryForObject("SELECT status FROM appointment WHERE " + Guest.BY_REFERENCE, String.class,
+				reference);
+	}
+
+	/** Pairs of CONFIRMED appointments that share a technician or a bay and overlap in time. */
+	private long overlappingConfirmedPairs() {
+		return id("""
+				SELECT count(*) FROM appointment a JOIN appointment b ON a.id < b.id
+				WHERE a.status = 'CONFIRMED' AND b.status = 'CONFIRMED'
+				  AND (a.technician_id = b.technician_id OR a.service_bay_id = b.service_bay_id)
+				  AND tstzrange(a.start_time, a.end_time, '[)') && tstzrange(b.start_time, b.end_time, '[)')
+				""");
 	}
 
 	private static String startTime(Booking booking) {

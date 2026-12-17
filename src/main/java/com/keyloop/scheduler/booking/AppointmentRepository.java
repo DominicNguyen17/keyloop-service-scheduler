@@ -4,8 +4,10 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 
+import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.EntityGraph;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
 
 /** Overlap predicates are half-open, {@code start < :end AND end > :start}, like {@link Interval#overlaps}. */
@@ -14,6 +16,14 @@ public interface AppointmentRepository extends JpaRepository<Appointment, Long> 
 	/** The appointment booked with the reference whose SHA-256 is {@code hash}, with what the confirmation shows. */
 	@EntityGraph(attributePaths = { "dealership", "vehicle", "serviceType" })
 	Optional<Appointment> findByBookingReferenceHash(byte[] hash);
+
+	/**
+	 * Row lock on the appointment only ({@code FOR NO KEY UPDATE}): serialises concurrent cancels of one booking.
+	 * No entity graph, so the lock can never extend to a joined row; associations load lazily, unlocked.
+	 */
+	@Lock(LockModeType.PESSIMISTIC_WRITE)
+	@Query("select a from Appointment a where a.bookingReferenceHash = :hash")
+	Optional<Appointment> findByBookingReferenceHashForUpdate(byte[] hash);
 
 	/** Appointments of every status at the dealership starting in {@code [from, to)}, by start time then id. */
 	@EntityGraph(attributePaths = { "serviceType", "technician", "serviceBay" })

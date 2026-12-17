@@ -40,7 +40,7 @@ class AppointmentController {
 	List<DayViewAppointment> list(
 			@RequestParam(required = false) @NotNull(message = "is required") Long dealershipId,
 			@RequestParam(required = false) @NotNull(message = "is required")
-			@DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate date) {
+			@DateTimeFormat(iso = DateTimeFormat.ISO.DATE) @SupportedYears LocalDate date) {
 		return bookingService.list(dealershipId, date);
 	}
 
@@ -48,6 +48,11 @@ class AppointmentController {
 	@GetMapping("/{reference}")
 	BookingConfirmation get(@PathVariable String reference) {
 		return bookingService.get(reference);
+	}
+
+	@PostMapping("/{reference}/cancel")
+	BookingConfirmation cancel(@PathVariable String reference) {
+		return bookingService.cancel(reference);
 	}
 
 }

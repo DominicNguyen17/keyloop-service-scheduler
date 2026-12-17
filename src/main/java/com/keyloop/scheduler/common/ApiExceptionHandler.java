@@ -5,6 +5,7 @@ import java.time.LocalDate;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import lombok.extern.slf4j.Slf4j;
@@ -35,6 +36,9 @@ import tools.jackson.databind.exc.MismatchedInputException;
 public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
 
 	private static final String UNEXPECTED = "An unexpected error occurred";
+
+	/** The first path segment after {@code /api/v1/appointments/}, where a booking reference goes. */
+	private static final Pattern REFERENCE_SEGMENT = Pattern.compile("^(/api/v1/appointments/)[^/]+");
 
 	@ExceptionHandler(ApiException.class)
 	ResponseEntity<ProblemDetail> handleApiException(ApiException ex) {
@@ -120,14 +124,14 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
 	@Override
 	protected ResponseEntity<Object> handleNoResourceFoundException(NoResourceFoundException ex, HttpHeaders headers,
 			HttpStatusCode status, WebRequest request) {
-		ex.getBody().setDetail("No endpoint %s %s".formatted(ex.getHttpMethod(), path(request)));
+		ex.getBody().setDetail("No endpoint %s %s".formatted(ex.getHttpMethod(), maskedPath(request)));
 		return super.handleNoResourceFoundException(ex, headers, status, request);
 	}
 
 	@Override
 	protected ResponseEntity<Object> handleHttpRequestMethodNotSupported(HttpRequestMethodNotSupportedException ex,
 			HttpHeaders headers, HttpStatusCode status, WebRequest request) {
-		ex.getBody().setDetail("Method %s is not supported for %s".formatted(ex.getMethod(), path(request)));
+		ex.getBody().setDetail("Method %s is not supported for %s".formatted(ex.getMethod(), maskedPath(request)));
 		return super.handleHttpRequestMethodNotSupported(ex, headers, status, request);
 	}
 
@@ -167,8 +171,10 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
 		return "has an invalid value";
 	}
 
-	private static String path(WebRequest request) {
-		return ((ServletWebRequest) request).getRequest().getRequestURI();
+	/** The request path with a booking reference replaced by {@code {reference}}, so it is never echoed. */
+	private static String maskedPath(WebRequest request) {
+		String path = ((ServletWebRequest) request).getRequest().getRequestURI();
+		return REFERENCE_SEGMENT.matcher(path).replaceFirst("$1{reference}");
 	}
 
 	private static ProblemDetail problemDetail(HttpStatusCode status, String code, String detail) {

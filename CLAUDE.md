@@ -2,7 +2,7 @@
 
 Spring Boot backend for Keyloop challenge Scenario A. Full design: `docs/system-design.md`, which is the **source of truth**: when this file, the README or the plan disagree with it, follow the design doc and fix the other file. Phases and their order: `docs/implementation-plan.md`. Log every meaningful AI interaction in `docs/ai-log.md`.
 
-**Current state:** Phases 0–5 are built, including guest booking. Next is Phase 6: cancel by booking reference, and availability.
+**Current state:** Phases 0–6 are built: guest booking, cancel by booking reference, and availability. Next is Phase 7: observability and the API contract.
 
 ## The brief (Scenario A, verbatim): every change must serve it
 

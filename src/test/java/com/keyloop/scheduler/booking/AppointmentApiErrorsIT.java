@@ -26,9 +26,12 @@ import org.springframework.test.web.servlet.request.MockMvcRequestBuilders;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.everyItem;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -189,9 +192,20 @@ class AppointmentApiErrorsIT {
 		// When
 		ResultActions result = perform(delete(APPOINTMENTS + "/1"));
 
+		// Then — the segment after /appointments is a reference path, so it is masked and never echoed
+		result.andExpectAll(problem(HttpStatus.METHOD_NOT_ALLOWED, "METHOD_NOT_ALLOWED",
+				"Method DELETE is not supported for /api/v1/appointments/{reference}"))
+			.andExpect(content().string(not(containsString("/appointments/1"))));
+	}
+
+	@Test
+	void shouldKeepTheFullPathInTheDetailWhenNoSegmentFollowsAppointments() throws Exception {
+		// When — nothing to mask
+		ResultActions result = perform(put(APPOINTMENTS));
+
 		// Then
 		result.andExpectAll(problem(HttpStatus.METHOD_NOT_ALLOWED, "METHOD_NOT_ALLOWED",
-				"Method DELETE is not supported for /api/v1/appointments/1"));
+				"Method PUT is not supported for /api/v1/appointments"));
 	}
 
 	@Test

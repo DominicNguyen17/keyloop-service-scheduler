@@ -105,6 +105,40 @@ The response is `201 Created` with the booking confirmation. The reference is ra
 
 A new customer (phone `+447400111222`) and a new vehicle (`AB12CDE`) were created. Look the booking up with `GET http://localhost:8080/api/v1/appointments/<bookingReference>`. Send the same request again and you get `409` `VEHICLE_ALREADY_BOOKED`.
 
+#### Cancel and free start times
+
+Cancel with the reference from the confirmation (PowerShell, then bash; replace `<bookingReference>`):
+
+```powershell
+curl.exe -i -X POST http://localhost:8080/api/v1/appointments/<bookingReference>/cancel
+```
+
+```bash
+curl -i -X POST http://localhost:8080/api/v1/appointments/<bookingReference>/cancel
+```
+
+The response is `200` with the confirmation and `"status":"CANCELLED"`; the slot is free again at once. Cancelling again gives:
+
+```json
+{"detail":"This appointment is already CANCELLED","status":409,"title":"Conflict","code":"INVALID_STATE"}
+```
+
+Free start times for an oil change at Keyloop London on 5 January 2099:
+
+```powershell
+curl.exe -s "http://localhost:8080/api/v1/dealerships/1/availability?serviceTypeId=1&date=2099-01-05"
+```
+
+```bash
+curl -s 'http://localhost:8080/api/v1/dealerships/1/availability?serviceTypeId=1&date=2099-01-05'
+```
+
+On an empty day this lists 39 start times, 08:00 to 17:30 local (UTC in winter). The start of the response:
+
+```json
+{"dealershipId":1,"serviceTypeId":1,"date":"2099-01-05","timeZone":"Europe/London","durationMinutes":30,"slots":[{"startTime":"2099-01-05T08:00:00Z","endTime":"2099-01-05T08:30:00Z"},{"startTime":"2099-01-05T08:15:00Z","endTime":"2099-01-05T08:45:00Z"}, ...]}
+```
+
 #### Test scenarios
 
 Each body below is sent the same way (`-d "@b.json"` and so on). These are the exact responses from a fresh start (`./mvnw spring-boot:test-run`) after running scenario a.
@@ -160,11 +194,13 @@ Dealership 1 is Keyloop London (`GB`, 08:00–18:00), dealership 2 is Keyloop Be
 | Method | Path | Purpose |
 |---|---|---|
 | POST | `/api/v1/appointments` | Book as a guest; returns the confirmation with the booking reference |
+| POST | `/api/v1/appointments/{reference}/cancel` | Cancel the booking; returns the confirmation with `status: CANCELLED` |
+| GET | `/api/v1/dealerships/{id}/availability?serviceTypeId=&date=` | Free start times for a service on a dealership's local date |
 | GET | `/api/v1/appointments/{reference}` | The booking confirmation, by booking reference |
 | GET | `/api/v1/appointments?dealershipId=&date=` | A dealership's day for the harness: times, service, technician, bay, status. No customer or vehicle data |
 | GET | `/api/v1/dealerships`, `/api/v1/service-types` | Read-only demo reference data |
 
-There is no endpoint that takes a sequential appointment id, and no customer list: ids are guessable and the list would expose personal data.
+There is no endpoint that takes a sequential appointment id (so no cancel by id), and no customer list: ids are guessable and the list would expose personal data.
 
 Errors use RFC 9457 `application/problem+json` with a machine-readable `code` and a human-readable `detail`. The full contract is in [`docs/system-design.md` §6](docs/system-design.md).
 
@@ -190,7 +226,17 @@ The rules the backend enforces. Each rule has a test. The reasoning behind each 
 - **A vehicle cannot have two overlapping confirmed appointments**, at any dealership.
 - **Cancelled appointments never block**, and **inactive technicians and bays are never used**.
 
-The checks run in this order, and the first failure is returned:
+**Cancelling**
+- **By booking reference only.** `POST /api/v1/appointments/{reference}/cancel` sets the status to `CANCELLED` and frees the technician and bay straight away; the record is kept.
+- **Only a confirmed appointment that has not started** can be cancelled. Checks, in order: unknown reference → 404 (the reference is never repeated); already cancelled → 409 `INVALID_STATE`; start time passed → 422 `APPOINTMENT_ALREADY_STARTED`, worded in the dealership's time zone.
+
+**Free start times (availability)**
+- `GET /api/v1/dealerships/{id}/availability?serviceTypeId=&date=` lists start times **every 15 minutes from opening time** on the dealership's local date, where the whole service fits in opening hours, the start is not in the past, and a qualified technician and a bay are both free: the booking rules, minus the vehicle.
+- It is **advisory and reserves nothing**; booking remains the authority.
+- A past date, a full day or a dealership with no active bay gives 200 with an empty list. Unknown dealership or service type gives 404; a service no active technician there can do gives 422 `SERVICE_NOT_OFFERED`; a missing or malformed `serviceTypeId` or `date` gives 400, one entry each.
+- **Dates** (here and in the day view) and booking start times must be in the years 0001–9999, otherwise 400.
+
+The booking checks run in this order, and the first failure is returned:
 
 | # | Check | Status | `code` |
 |---|---|---|---|
@@ -206,12 +252,11 @@ The checks run in this order, and the first failure is returned:
 
 Step 3 needs the dealership's country, so it runs after step 2. A request with a format error *and* an invalid phone number therefore gets two 400s in turn: first the format error, then the phone.
 
-**Concurrent requests:** when many requests race for the last free slot, exactly one wins and the rest get the same 409 the normal check would give (`NO_CAPACITY` or `VEHICLE_ALREADY_BOOKED`). No request gets a 500, and no booking is lost. Bookings at one dealership run one at a time, while different dealerships run in parallel. The same vehicle can never be double-booked, even at two dealerships at once. First-time bookings that race with the same new phone number or plate never create a duplicate customer or vehicle.
+**Concurrent requests:** when many requests race for the last free slot, exactly one wins and the rest get the same 409 the normal check would give (`NO_CAPACITY` or `VEHICLE_ALREADY_BOOKED`). No request gets a 500, and no booking is lost. Bookings at one dealership run one at a time, while different dealerships run in parallel. The same vehicle can never be double-booked, even at two dealerships at once. First-time bookings that race with the same new phone number or plate never create a duplicate customer or vehicle. Racing cancels of one booking give one 200 and the rest 409 `INVALID_STATE`, and a cancel never waits for a booking's locks.
 
-### Planned, not built yet
+### Not built (out of scope for the MVP)
 
-- **Phase 6:** cancel by booking reference (`POST /api/v1/appointments/{reference}/cancel`), and free start times (`GET /api/v1/dealerships/{id}/availability`). There will never be a cancel by id.
-- **Out of scope for the MVP:** authentication and staff logins, SMS one-time codes and email verification, real email or SMS confirmations, rate limiting, vehicle ownership transfer and DMS/CRM integration. Also not modelled: technician shifts, leave, per-weekday hours, bay types, and choosing a technician or bay. All are listed under future work in the design doc, with the accepted risks of guest booking (§10.1).
+Authentication and staff logins, SMS one-time codes and email verification, real email or SMS confirmations, rate limiting, vehicle ownership transfer and DMS/CRM integration. Also not modelled: technician shifts, leave, per-weekday hours, bay types, and choosing a technician or bay. All are listed under future work in the design doc, with the accepted risks of guest booking (§10.1). Observability and packaging are the next phases (`docs/implementation-plan.md`, Phases 7–8).
 
 ## Tests
 
@@ -221,14 +266,14 @@ The suite validates the core business logic at three levels:
 |---|---|---|
 | Unit (pure logic, milliseconds) | `IntervalTest`, `OpeningHoursTest`, `ResourceAllocatorTest`, `PhoneNumberNormalizerTest`, `RegistrationPlateTest`, `BookingReferenceTest` | Overlap rules, opening hours across time zones and DST, lowest-id assignment, free-slot generation; phone numbers read in the dealership's country and too-long numbers rejected; plate normalisation; booking references that are random, 22 characters and stored only as a SHA-256 hash |
 | Database constraints | `AppointmentConstraintIT`, `PersistenceMappingIT` | PostgreSQL itself rejects overlapping appointments for a technician, bay or vehicle (SQLSTATE `23P01`), **even when inserts bypass the application**. It also rejects a duplicate phone, plate, VIN or booking-reference hash (`23505`), and a phone, plate or country code that is not normalised (`23514`). The demo data is checked row by row |
-| Concurrency | `ConcurrentBookingIT`, `ConstraintBackstopApiIT` | 20 real HTTP requests released together, each scenario repeated 5 times: exact 201/409 counts and no 500s. Two deterministic tests prove the dealership lock and the vehicle lock are each required. First-time guests racing with the same new phone, plate or VIN never create a duplicate and never get a 500. When the database itself rejects an overlap, the client still gets a clean 409, and a just-created customer and vehicle are rolled back |
-| API (end to end) | `GuestBookingApiIT`, `AppointmentApiIT`, `AppointmentApiErrorsIT`, `AppointmentListApiIT`, `ReferenceDataApiIT`, `UnexpectedErrorApiIT`, `ServiceSchedulerApplicationIT` | Every business rule and error above, including scenarios a–d and the order of checks, with the exact status, `code` and message. Each failed request is also checked to write no appointment, customer or vehicle. No response contains an internal id |
+| Concurrency | `ConcurrentBookingIT`, `ConstraintBackstopApiIT` | 20 real HTTP requests released together, each scenario repeated 5 times: exact 201/409 counts and no 500s. Two deterministic tests prove the dealership lock and the vehicle lock are each required. First-time guests racing with the same new phone, plate or VIN never create a duplicate and never get a 500. When the database itself rejects an overlap, the client still gets a clean 409, and a just-created customer and vehicle are rolled back. Cancel: twenty racing cancels give one 200; a cancel racing twenty bookings never double-books; deterministic lock tests prove a cancel never waits for a booking's locks and a second cancel waits for the first |
+| API (end to end) | `GuestBookingApiIT`, `CancelAppointmentApiIT`, `AvailabilityApiIT`, `AppointmentApiIT`, `AppointmentApiErrorsIT`, `AppointmentListApiIT`, `ReferenceDataApiIT`, `UnexpectedErrorApiIT`, `ServiceSchedulerApplicationIT` | Every business rule and error above, including scenarios a–d, the order of checks, cancel, and availability (time zones, DST, a far-offset zone, and a test that books every listed quarter hour and is refused every unlisted one), with the exact status, `code` and message. Each failed request is also checked to write no appointment, customer or vehicle. No response contains an internal id |
 
 Integration tests run against real PostgreSQL, never H2, because H2 cannot enforce exclusion constraints.
 
 ## Frontend test harness
 
-A single page served at `http://localhost:8080/` (`src/main/resources/static/index.html`, plain HTML/CSS/JS, no build step). It lets you book as a guest (name, phone, optional email, plate, make, model, optional VIN), see the booking confirmation with its reference, look a booking up by reference, view a dealership's day as a timeline per technician and bay, and see every API response and error exactly as returned. It never shows other customers' data. Cancel arrives in Phase 6.
+A single page served at `http://localhost:8080/` (`src/main/resources/static/index.html`, plain HTML/CSS/JS, no build step). It lets you book as a guest (name, phone, optional email, plate, make, model, optional VIN), see the booking confirmation with its reference, look a booking up by reference and cancel it, list free start times and pick one, view a dealership's day as a timeline per technician and bay, and see every API response and error exactly as returned. It never shows other customers' data.
 
 - The frontend is intended primarily as a testing and demonstration interface for the backend, not a full production frontend.
 - The backend is the primary deliverable. The frontend is deliberately simple, with no business logic in the client: it sends requests and shows the API's answers unchanged.
@@ -271,6 +316,7 @@ The full step-by-step record is in [`docs/ai-log.md`](docs/ai-log.md). This sect
 - **Manual checks.** The running app was exercised through the test-harness UI, and each error message was compared with the API contract.
 - **Claims checked against the real library, not taken on trust.** In Phase 5 the AI first picked UK "drama" numbers (`07700 900xxx`) as demo phones. Running them through libphonenumber before any test was written showed they are rejected as invalid, so the docs were changed first. Later a reviewer suspected that a valid long German number would cause a 500. The same check confirmed it (`030 1234567890123` is valid but 18 characters in E.164), and it became a failing test before the fix.
 - **Two reviews, one red/green round.** After Phase 5 went green, `code-reviewer` and `qa-subagent` reviewed it in parallel. Their findings became new tests first. 25 of them failed and were then fixed: two 500s, unbounded input echoed in errors, a blank email stored as `''`, and a misleading country in phone errors. The rest passed straight away and stay as regression pins: three races, order-of-checks pairs, and the 404 that must not echo a booking reference.
+- **Phase 6 had the same loop.** Reviewers found that a date such as `+999999999-12-31` gave a 500 on availability, on the day view and on booking, and that a "method not supported" error repeated a booking reference from the URL. Both became failing tests, then fixes. QA also noticed that the design doc wrongly said a booking waits for an uncommitted cancel; a deterministic test showed it answers 409 at once, and the doc was corrected.
 - **Honest log.** Mistakes are kept visible. One example: an AI summary that understated a review blocker was corrected in the log, with a note explaining the correction.
 
 ### Quality: how I ensured the final quality

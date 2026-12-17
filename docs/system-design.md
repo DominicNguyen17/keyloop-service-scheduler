@@ -1,6 +1,6 @@
 # System Design: Unified Service Scheduler (Keyloop Scenario A)
 
-> **Status, 2026-12-16.** This document is the source of truth for the design. Phases 0–5 of `docs/implementation-plan.md` are built, including guest booking (Phase 5). Cancel by booking reference and availability are Phase 6 and not built yet; an id-based cancel will never be built.
+> **Status, 2026-12-16.** This document is the source of truth for the design. Phases 0–6 of `docs/implementation-plan.md` are built: guest booking (Phase 5), and cancel by booking reference and availability (Phase 6). An id-based cancel will never be built. Observability and packaging (Phases 7–8) are next.
 
 ## 1. Problem and scope
 
@@ -13,8 +13,8 @@ The scheduler replaces manual booking of service appointments at car dealerships
 - find the returning customer by phone number, or create the customer and the vehicle during the booking
 - return a booking confirmation with an unguessable booking reference
 - get an appointment by its booking reference
-- cancel an appointment by its booking reference *(Phase 6, not built yet)*
-- list available start times for a day *(Phase 6, not built yet)*
+- cancel an appointment by its booking reference
+- list available start times for a day
 
 **Out of scope (see §10):**
 - authentication, customer accounts and staff logins
@@ -39,7 +39,7 @@ The brief leaves these points open. Each one is the assumption we made.
 | Choosing the technician and bay | The system assigns both automatically, picking the free candidate with the lowest id so the result is deterministic. Clients do not choose. |
 | Opening hours | Each dealership has one daily `opens_at`–`closes_at` window and an IANA time zone. An appointment must start and end within that window on the same local day. |
 | Technician availability | Technicians work all of the dealership's opening hours. No rosters, breaks or leave. |
-| Time handling | The API takes ISO-8601 timestamps with an offset; a timestamp without an offset is rejected. Start times must be on a whole minute (no seconds), so the stored value always equals the requested one. Times are stored as `timestamptz` (UTC). Opening hours are checked in the dealership's zone, so daylight-saving changes are handled. |
+| Time handling | The API takes ISO-8601 timestamps with an offset; a timestamp without an offset is rejected. Start times must be on a whole minute (no seconds), so the stored value always equals the requested one. Dates and start times must fall in the years 0001–9999; anything outside is a 400, because PostgreSQL's `timestamptz` cannot hold every date Java parses. Times are stored as `timestamptz` (UTC). Opening hours are checked in the dealership's zone, so daylight-saving changes are handled. |
 | Interval semantics | Intervals are half-open `[start, end)`. An appointment ending at 10:00 does not conflict with one starting at 10:00. |
 | Booking channel | "Replace manual booking systems" means customers book online themselves, as **guests**: they give contact details and no account or login is needed. A customer never sees other customers or their vehicles. |
 | Customer identity | The **phone number is the matching key**. It is normalised to E.164 (for example `+447400123456`) before every lookup and before it is stored. Parsing uses Google's libphonenumber: a number without a country code is read in the **dealership's country** (`dealership.country_code`), and a number with one (`+49…`) keeps it. A number that libphonenumber does not accept as valid, or whose E.164 form has more than 15 digits (libphonenumber accepts some longer German numbers), is rejected with 400 `VALIDATION_FAILED`. The message names the dealership's country only when it was used: `'07400 12' is not a valid phone number for GB (the dealership's country)`, but `'+49 123' is not a valid phone number`. If a customer with that phone number exists, that record is reused, and **its stored name and email are never overwritten** by what the booking form says. If not, a new customer is created. The phone number is **not verified** in the MVP (see §10.1). |
@@ -50,7 +50,8 @@ The brief leaves these points open. Each one is the assumption we made.
 | Booking reference | A cryptographically random token (128 bits from `SecureRandom`, Base64url, 22 characters) is created for each booking and returned **once**, in the `201` response. Only its SHA-256 hash is stored. Customers view and cancel their booking with it; sequential appointment ids are never a public identifier. A lost reference cannot be recovered by the system (see §10.1). |
 | Vehicle double-booking | A vehicle cannot be in two confirmed appointments that overlap, at any dealership. |
 | "Real-time" | Availability is checked synchronously inside the booking transaction. Nothing is held or reserved before confirmation. |
-| Cancellation | Cancelling sets `status = CANCELLED`, which frees the technician and bay straight away. |
+| Cancellation | The customer cancels with the booking reference; there is no cancel by id. Cancelling sets `status = CANCELLED`, which frees the technician and bay straight away, and the row is kept as a record. Only a `CONFIRMED` appointment that has **not started yet** can be cancelled: a cancelled one gives 409 `INVALID_STATE`, and one whose start time has passed gives 422 `APPOINTMENT_ALREADY_STARTED`, so a past appointment's record is never rewritten. |
+| Availability | Free start times are offered every 15 minutes from opening time, for one service type on one local date. A start time is listed when the whole service fits inside opening hours, it is not in the past, and a qualified technician and a bay are both free for the whole duration: the same rules as booking, minus the vehicle (which the query does not know). The list is advisory and reserves nothing. |
 
 ## 3. Architecture
 
@@ -298,11 +299,21 @@ sequenceDiagram
   end
 ```
 
+### Cancel flow
+
+`POST /appointments/{reference}/cancel` runs in one `@Transactional` method:
+
+1. Hash the reference and load the appointment with a row lock (`PESSIMISTIC_WRITE`). No row gives 404, without echoing the reference.
+2. Not `CONFIRMED` gives 409 `INVALID_STATE`. A start time that is not in the future gives 422 `APPOINTMENT_ALREADY_STARTED`.
+3. Set `status = CANCELLED` and return the confirmation with the new status.
+
+Cancel locks only the appointment row, and waits for no other lock while holding it, so it cannot form a cycle with a booking. The locking query fetches nothing else, so the lock cannot spread to the dealership or vehicle rows whatever SQL Hibernate writes. A booking does not wait on an uncommitted cancel: under READ COMMITTED its pre-check still sees the committed `CONFIRMED` row and answers 409 `NO_CAPACITY`, and a retry after the cancel commits succeeds. Two concurrent cancels of the same booking are serialised by the row lock: the second sees `CANCELLED` and gets the normal 409. The `version` column is not used for this.
+
 ### Availability query
 
-`GET /dealerships/{id}/availability?serviceTypeId=&date=` loads the same day snapshot once. It generates candidate start times every 15 minutes inside opening hours, then keeps the ones where `allocate` finds a pair.
+`GET /dealerships/{id}/availability?serviceTypeId=&date=` is read-only and takes no locks. It loads the dealership, the service type, the active qualified technicians, the active bays and the day's confirmed appointments once, then calls the pure `ResourceAllocator.freeSlots`. That function generates candidate start times every 15 minutes from opening time and keeps those that fit in opening hours, are not in the past, and where `allocate` finds a pair.
 
-The result is advisory and reserves nothing; `POST /appointments` remains the authority.
+The result is advisory and reserves nothing; `POST /appointments` remains the authority. Errors follow booking: unknown dealership or service type gives 404, and no active qualified technician gives 422 `SERVICE_NOT_OFFERED`. A past date, or a day with nothing free, gives 200 with an empty list.
 
 ## 6. REST API
 
@@ -314,8 +325,8 @@ Base path `/api/v1`. Bodies are JSON and times are ISO-8601 with an offset. The 
 |---|---|---|---|
 | POST | `/appointments` | Guest booking: find or create the customer and vehicle, check availability, assign a technician and bay | 201 + `Location: /api/v1/appointments/{reference}` |
 | GET | `/appointments/{reference}` | The booking confirmation, looked up by booking reference | 200 |
-| POST | `/appointments/{reference}/cancel` | Cancel by booking reference; frees the technician and bay *(Phase 6, not built yet)* | 200 |
-| GET | `/dealerships/{id}/availability?serviceTypeId=&date=` | Free start times on a local date *(Phase 6, not built yet)* | 200 |
+| POST | `/appointments/{reference}/cancel` | Cancel by booking reference; frees the technician and bay | 200 |
+| GET | `/dealerships/{id}/availability?serviceTypeId=&date=` | Free start times on a local date | 200 |
 | GET | `/appointments?dealershipId=&date=` | Dealership day view for the harness: times, service, technician, bay and status. **No customer data, no vehicle data, no ids that act as booking identifiers, no booking references.** | 200 |
 | GET | `/dealerships`, `/service-types` | Read-only seeded reference data (unchanged) | 200 |
 
@@ -358,20 +369,39 @@ The day view and reference-data endpoints exist for the frontend test harness (`
 ```
 
 - The `bookingReference` is shown **only in this response**. The server keeps only its hash.
-- `GET /appointments/{reference}` returns the same shape. After cancel, `status` is `CANCELLED`.
+- `GET /appointments/{reference}` returns the same shape. `POST /appointments/{reference}/cancel` returns it too, with `status` `CANCELLED`.
 - The assigned technician and bay are recorded on the appointment (requirement 3) and shown in the staff day view. The customer's confirmation leaves them out because they are internal.
 - No internal appointment, customer or vehicle id is returned.
 
-**Error model:** `ProblemDetail` with `code` and `traceId`. Every `detail` is a clear, human-readable message that names the resource and the value involved, for example `Dealership with id 7 does not exist`. Responses never include stack traces or SQL. Two deliberate privacy exceptions: the response to an unknown booking reference never contains the reference anywhere in its body, and a 422 for a vehicle owned by someone else does not name the other customer. A 400 may echo the client's own phone or plate, which is why both have a length limit.
+**Availability response** (`GET /dealerships/1/availability?serviceTypeId=1&date=2099-01-05`), with times in UTC:
+
+```json
+{
+  "dealershipId": 1,
+  "serviceTypeId": 1,
+  "date": "2099-01-05",
+  "timeZone": "Europe/London",
+  "durationMinutes": 30,
+  "slots": [
+    { "startTime": "2099-01-05T08:00:00Z", "endTime": "2099-01-05T08:30:00Z" },
+    { "startTime": "2099-01-05T08:15:00Z", "endTime": "2099-01-05T08:45:00Z" }
+  ]
+}
+```
+
+It contains no customer or vehicle data.
+
+**Error model:** `ProblemDetail` with `code` and `traceId`. Every `detail` is a clear, human-readable message that names the resource and the value involved, for example `Dealership with id 7 does not exist`. Responses never include stack traces or SQL. Two deliberate privacy exceptions: the response to an unknown booking reference never contains the reference anywhere in its body (in a "no endpoint" or "method not supported" detail, the path segment after `/appointments/` is shown as `{reference}`), and a 422 for a vehicle owned by someone else does not name the other customer. A 400 may echo the client's own phone or plate, which is why both have a length limit.
 
 | Status | `code` | When |
 |---|---|---|
-| 400 | `MALFORMED_REQUEST` / `VALIDATION_FAILED` | The JSON cannot be parsed, or a field is missing or invalid. Guest booking adds, for example: `customer.name must not be blank`, `customer.name must be at most 100 characters`, `customer.name must not contain control characters`, `customer.phone must be at most 32 characters`, `customer.phone '+49 123' is not a valid phone number`, `customer.phone must not be blank`, `customer.phone '12345' is not a valid phone number for GB (the dealership's country)`, `vehicle.registration must not be blank`, `vehicle.registration 'AB-12-CDÉ' must contain only letters, digits, spaces and hyphens`, `vehicle.make must not be blank`, `customer.email must be a well-formed email address`, `vehicle.vin must be 17 letters and digits (no I, O or Q)`. |
+| 400 | `MALFORMED_REQUEST` / `VALIDATION_FAILED` | The JSON cannot be parsed, or a field is missing or invalid. Guest booking adds, for example: `customer.name must not be blank`, `customer.name must be at most 100 characters`, `customer.name must not contain control characters`, `customer.phone must be at most 32 characters`, `customer.phone '+49 123' is not a valid phone number`, `customer.phone must not be blank`, `customer.phone '12345' is not a valid phone number for GB (the dealership's country)`, `vehicle.registration must not be blank`, `vehicle.registration 'AB-12-CDÉ' must contain only letters, digits, spaces and hyphens`, `vehicle.make must not be blank`, `customer.email must be a well-formed email address`, `vehicle.vin must be 17 letters and digits (no I, O or Q)`. Query and path parameters, one entry each: `serviceTypeId is required`, `date is required`, `date must be a date in ISO format, e.g. 2099-01-05`, `serviceTypeId must be a whole number`, `dealershipId must be a whole number`, `date must be between 0001-01-01 and 9999-12-31`; in the body, `startTime must be between 0001-01-01T00:00:00Z and 9999-12-31T23:59:59Z`. |
 | 404 | `NOT_FOUND` | Unknown dealership or service type (`Dealership with id 7 does not exist`), or no appointment for a booking reference (`No appointment matches this booking reference`; any value, including a numeric id). |
 | 409 | `NO_CAPACITY` | No free qualified technician and bay together for the whole duration (also when the dealership has no active bay). If no *active* technician holds the skill at all, the answer is 422 `SERVICE_NOT_OFFERED` instead. |
 | 409 | `VEHICLE_ALREADY_BOOKED` | The vehicle already has an overlapping confirmed appointment: `Vehicle LD19KXP already has a confirmed appointment overlapping the requested time` |
-| 409 | `INVALID_STATE` | Cancelling an appointment that is not confirmed (Phase 6): `This appointment is already CANCELLED` |
-| 422 | `START_IN_PAST`, `OUTSIDE_OPENING_HOURS`, `SERVICE_NOT_OFFERED` | Business-rule failures |
+| 409 | `INVALID_STATE` | Cancelling an appointment that is not confirmed: `This appointment is already CANCELLED` |
+| 422 | `START_IN_PAST`, `OUTSIDE_OPENING_HOURS`, `SERVICE_NOT_OFFERED` | Business-rule failures. `SERVICE_NOT_OFFERED` is also the answer to an availability query for a service no active technician there can do. |
+| 422 | `APPOINTMENT_ALREADY_STARTED` | Cancelling an appointment whose start time has passed: `This appointment started at 09:00 (Europe/London) on 2026-12-14 and can no longer be cancelled` |
 | 422 | `VIN_ALREADY_REGISTERED` | A new plate was submitted with a VIN that belongs to another vehicle. Detail: `VIN WVWZZZ1KZ8W123456 is already registered to another vehicle`. |
 | 422 | `VEHICLE_NOT_OWNED_BY_CUSTOMER` | The plate is registered to a different customer. Detail: `Vehicle AB12CDE is registered to another customer. Ownership changes are made by the dealership, not through online booking.` |
 
@@ -432,7 +462,7 @@ The day view and reference-data endpoints exist for the frontend test harness (`
 - **Reliability.**
   - The schema is versioned by Flyway and validated at startup.
   - Constraints guard against bugs and manual SQL.
-  - Cancellation uses `@Version` to avoid lost updates.
+  - Cancel locks the appointment row, so concurrent cancels cannot lose an update.
   - Shutdown is graceful.
 - **Maintainability.**
   - Feature packages (`booking`, `dealership`, `customer`, `common`).
@@ -478,19 +508,20 @@ The code is built test-first (TDD). Each behaviour starts as a failing test draw
 | Test | Type | Proves |
 |---|---|---|
 | `ResourceAllocatorTest` | pure JUnit, parameterised | Back-to-back bookings are allowed. Every overlap shape is rejected (start, end, containing, contained). Technician free but bay busy, and the reverse. An unqualified technician is never picked. Assignment is deterministic. Slot generation respects opening hours. |
-| `AppointmentApiIT` | `@SpringBootTest` + Testcontainers + MockMvc | 201 happy path with a persisted record. The 404, 409 and 422 cases. Cancel frees the slot. |
-| `ConcurrentBookingIT` | Testcontainers, real HTTP, `ExecutorService` + `CountDownLatch`, each race `@RepeatedTest(5)` | 20 parallel requests for one slot: capacity 1 gives exactly one 201 and nineteen 409s; capacity 2 gives exactly two, on distinct technicians and bays. The same vehicle at two dealerships gives exactly one 201. Two dealerships do not block each other. Partly overlapping and back-to-back slots race correctly. Two deterministic tests hold a dealership or vehicle lock from JDBC, proving each lock is required. |
+| `AppointmentApiIT` | `@SpringBootTest` + Testcontainers + MockMvc | 201 happy path with a persisted record. The 404, 409 and 422 cases. |
+| `ConcurrentBookingIT` | Testcontainers, real HTTP, `ExecutorService` + `CountDownLatch`, each race `@RepeatedTest(5)` | 20 parallel requests for one slot: capacity 1 gives exactly one 201 and nineteen 409s; capacity 2 gives exactly two, on distinct technicians and bays. The same vehicle at two dealerships gives exactly one 201. Two dealerships do not block each other. Partly overlapping and back-to-back slots race correctly. Two deterministic tests hold a dealership or vehicle lock from JDBC, proving each lock is required. Cancel races: twenty cancels of one booking give one 200 and nineteen 409s; a cancel racing twenty bookings for the freed slot never double-books. Deterministic cancel lock tests: a cancel is not blocked by a booking's dealership and vehicle locks, a second cancel waits and gets 409, and a booking does not wait on an uncommitted cancel. |
 | `ConstraintBackstopApiIT` | Spy on the repository to skip the pre-checks | When the database constraint itself rejects the insert, the client gets the same 409 the pre-check gives, and no row is written. |
 | `AppointmentConstraintIT` | Testcontainers, plain JDBC | Inserting overlapping rows while **bypassing the service** fails with SQLSTATE `23P01` for technician, bay and vehicle. Back-to-back rows and cancelled rows are accepted. |
 
-**Guest booking (Phase 5, built).** The existing API, concurrency and backstop tests were moved to the guest-booking request; their scheduling assertions did not change. Cancel by reference is Phase 6 and not built yet.
+**Guest booking (Phase 5), cancel and availability (Phase 6).** The existing API, concurrency and backstop tests were moved to the guest-booking request; their scheduling assertions did not change.
 
-| Test | Type | Will prove |
+| Test | Type | Proves |
 |---|---|---|
 | `PhoneNumberNormalizerTest`, `RegistrationPlateTest` | pure JUnit, parameterised | National and international forms of one number give the same E.164 value, using the dealership's country. Invalid numbers are rejected. Plates are upper-cased with spaces and hyphens removed. |
 | `BookingReferenceTest` | pure JUnit | References are 22 Base64url characters, differ every time, and the stored hash matches the token. |
-| `GuestBookingApiIT` (Phase 5) | Testcontainers + MockMvc | First booking creates a customer and a vehicle. A returning phone number in another format reuses the customer and leaves the stored name and email unchanged. A returning customer with a new plate gets a new vehicle. A known plate of the same customer is reused without changing make or model. A plate of another customer gives 422 with the exact detail and writes nothing. An invalid phone number gives 400 with the exact detail. Each missing required field gives 400. A 409 or 422 leaves no new customer or vehicle behind. Get works by reference; an unknown reference (including a numeric id) gives 404. `GET /customers` is gone. No response contains an internal appointment, customer or vehicle id. The stored appointment links customer, vehicle, technician and bay. |
-| Cancel by reference (Phase 6, not written yet) | Testcontainers + MockMvc | Cancel by reference returns `CANCELLED` and frees the slot; cancelling twice gives 409 `INVALID_STATE`; an unknown reference gives 404. |
+| `GuestBookingApiIT` | Testcontainers + MockMvc | First booking creates a customer and a vehicle. A returning phone number in another format reuses the customer and leaves the stored name and email unchanged. A returning customer with a new plate gets a new vehicle. A known plate of the same customer is reused without changing make or model. A plate of another customer gives 422 with the exact detail and writes nothing. An invalid phone number gives 400 with the exact detail. Each missing required field gives 400. A 409 or 422 leaves no new customer or vehicle behind. Get works by reference; an unknown reference (including a numeric id) gives 404. `GET /customers` is gone. No response contains an internal appointment, customer or vehicle id. The stored appointment links customer, vehicle, technician and bay. |
+| `CancelAppointmentApiIT` | Testcontainers + MockMvc | Cancel by reference returns `CANCELLED` and frees the slot for the same vehicle or another booking; cancelling twice gives 409 `INVALID_STATE`; an appointment that has started gives 422 `APPOINTMENT_ALREADY_STARTED` in the dealership's zone; an unknown, numeric, near-miss or odd reference gives 404 without echoing it; a failed cancel changes no row. |
+| `AvailabilityApiIT` | Testcontainers + MockMvc | Slots every 15 minutes inside opening hours in the dealership's zone, across DST changes and a far-offset zone. Busy technicians or bays, bookings from the previous local day, cancelled appointments and inactive resources are handled. Past slots, a full day, no active bay and a too-long service give an empty list. Every listed quarter hour can be booked and every unlisted one cannot. The 404, 422 and 400 cases, including dates outside years 0001–9999. |
 | Concurrent first bookings | added to `ConcurrentBookingIT` | Parallel first-time bookings with the same new phone and plate create exactly one customer row and one vehicle row, with no 500s. |
 | Constraint tests | added to `AppointmentConstraintIT`, plain JDBC | A duplicate phone, plate or booking-reference hash is rejected (SQLSTATE `23505`), and a phone or plate that is not normalised is rejected by the CHECK (SQLSTATE `23514`). The overlap constraints still give `23P01`. |
 
