@@ -1,0 +1,7 @@
+# Send only what the build needs
+*
+!.mvn
+!mvnw
+!pom.xml
+!src
+src/test

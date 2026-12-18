@@ -2,7 +2,7 @@
 
 Spring Boot backend for Keyloop challenge Scenario A. Full design: `docs/system-design.md`, which is the **source of truth**: when this file, the README or the plan disagree with it, follow the design doc and fix the other file. Phases and their order: `docs/implementation-plan.md`. Log every meaningful AI interaction in `docs/ai-log.md`.
 
-**Current state:** Phases 0–7 are built: guest booking, cancel by booking reference, availability, and observability with the API contract (`docs/openapi.yaml`, kept in sync by `OpenApiContractIT`). Next is Phase 8: packaging and the final clean-clone check.
+**Current state:** Phases 0–7 are built: guest booking, cancel by booking reference, availability, and observability with the API contract (`docs/openapi.yaml`, kept in sync by `OpenApiContractIT`). Phase 8 is in progress: the Docker packaging (`Dockerfile`, `app` service in `compose.yaml`) is done; the final review and the clean-clone check are next.
 
 ## The brief (Scenario A, verbatim): every change must serve it
 

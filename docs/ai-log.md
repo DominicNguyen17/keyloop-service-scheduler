@@ -533,3 +533,17 @@ Add one entry per meaningful interaction. Keep it honest: record what the AI got
 - **Decision:** Added 12 new rows to §2 (services per appointment, how far ahead, bookings per customer, who can book a vehicle, shared records, service and vehicle match, changing a booking, no free slot, after the booking, later changes to resources, price, volume) and made 8 existing rows explicit (for example, weekends and holidays count as working days, and a booking may start between the suggested 15-minute times). README "Not built" and §10.2 updated to match. No behaviour changed.
 - **Found on the way:** design doc §9 claims a partial GiST index on `(dealership_id, tstzrange)` and statement and transaction timeouts. Neither exists in the migrations or the configuration: the index had been removed in the Phase 1 and Phase 3 reviews, but the documents were never updated. Claude asked whether to correct the text or build both; the user chose to correct it. §4, §9, §10.2 and the implementation plan now say what exists.
 - **Verification:** each row was checked against the code or the schema. No tests were run, because only documentation changed.
+
+### 2026-12-18 — Phase 8, part 1: Docker packaging
+- **Phase:** Implementation
+- **Tool:** Claude Code (Claude Opus 5.5)
+- **Prompt:** "start phase 8 with the Docker packaging"
+- **AI output:** a two-stage `Dockerfile` (built with the Maven wrapper, run as a non-root user on a Java 17 runtime), a `.dockerignore` that sends only the build inputs, and an `app` service in `compose.yaml` with a health check and an `APP_PORT` variable. The README now has three ways to run the app.
+- **Decision:** Kept small on purpose: no layered jar, JVM tuning or registry publishing, because nothing needs them. Tests are not part of the image build, because Testcontainers needs Docker.
+- **Found on the way:** `mvnw` was committed without its executable bit, so `./mvnw` failed with "Permission denied" on a fresh Linux clone. Development on Windows had hidden this. Reproduced in a Linux container, fixed in Git, and checked again there.
+- **Also changed:** `docker compose up -d` now starts the app too, so the README's database-only command became `docker compose up -d postgres`.
+- **Verification:**
+  - Every step of `docs/manual-testing.md` was sent to the containerised app through the API, with the expected results. Twenty parallel bookings for one slot gave one 201 and nineteen 409s.
+  - Bookings survived `docker compose down` and `up`, and the app shut down cleanly.
+  - In a fresh clone, the README's Compose commands worked (with other ports, because 5432 and 8080 were in use) and `clean verify` passed: 97 unit and 432 integration tests.
+- **Still to do in Phase 8:** the whole-codebase review, the README example check, and the final clean-clone check after them.

@@ -19,8 +19,8 @@ The backend is the deliverable. A small test-harness UI is included to try it ou
 
 ### Prerequisites
 
-- **JDK 17** or newer.
-- **Docker**, running. The database and the integration tests use it.
+- **Docker**, running. The database, the integration tests and the packaged app use it.
+- **JDK 17** or newer, to build, test or run outside Docker. Option 1 below needs only Docker.
 - Maven is not needed: the repository includes the Maven wrapper (`./mvnw`, or `mvnw.cmd` on Windows).
 
 ### Build and test
@@ -45,16 +45,24 @@ The API contract is committed as `docs/openapi.yaml`, and `OpenApiContractIT` fa
 
 ### Run the application
 
-**Option 1: one command, no setup.** This starts the app with a throwaway PostgreSQL in Docker through Testcontainers. Data is lost when you stop it.
+**Option 1: everything in Docker.** This builds the app image, starts it with PostgreSQL, and returns when both are healthy. No JDK is needed, and data persists between runs.
+
+```powershell
+docker compose up -d --build --wait
+```
+
+Read the app's log with `docker compose logs app`. Stop everything with `docker compose down`; add `-v` to delete the data too.
+
+**Option 2: a throwaway database.** This runs the app with the local JDK and starts a temporary PostgreSQL in Docker through Testcontainers. Data is lost when you stop it.
 
 ```powershell
 ./mvnw spring-boot:test-run
 ```
 
-**Option 2: Docker Compose PostgreSQL**, where data persists between runs:
+**Option 3: the app with the local JDK, PostgreSQL in Docker Compose.** It uses the same stored data as option 1:
 
 ```powershell
-docker compose up -d
+docker compose up -d postgres
 ```
 
 ```powershell
@@ -70,21 +78,30 @@ Flyway creates the schema and loads demo data on startup: 2 dealerships, their b
 
 The console log is JSON (ECS format), one object per line, each with a `traceId` while a request is running. Every error response carries the same `traceId`, so an error a client reports can be found in the logs. An incoming W3C `traceparent` header is honoured. Logs never contain names, emails, phone numbers, plates, VINs or booking references.
 
-> **If port 5432 is already in use** (for example by a local PostgreSQL), use another port for both the database and the app:
+> **If port 5432 is already in use** (for example by a local PostgreSQL), publish the database on another port. For option 1:
 >
 > ```powershell
-> $env:POSTGRES_PORT=55432; docker compose up -d
+> $env:POSTGRES_PORT=55432; docker compose up -d --build --wait
+> ```
+>
+> For option 3, the app needs the new port too:
+>
+> ```powershell
+> $env:POSTGRES_PORT=55432; docker compose up -d postgres
 > ```
 >
 > ```powershell
 > $env:DB_URL="jdbc:postgresql://localhost:55432/scheduler"; ./mvnw spring-boot:run
 > ```
+>
+> **If port 8080 is already in use**, set `APP_PORT` the same way for option 1, for example `$env:APP_PORT=8081`, and open that port instead.
 
 | Variable | Default | Used by |
 |---|---|---|
 | `DB_URL` | `jdbc:postgresql://localhost:5432/scheduler` | application |
 | `DB_USERNAME` / `DB_PASSWORD` | `scheduler` / `scheduler` | application |
-| `POSTGRES_PORT` | `5432` | `compose.yaml` |
+| `POSTGRES_PORT` | `5432` | `compose.yaml`: the database's port on your machine |
+| `APP_PORT` | `8080` | `compose.yaml`: the app's port on your machine |
 
 ### Test manually
 
@@ -277,7 +294,7 @@ Step 3 needs the dealership's country, so it runs after step 2. A request with a
 
 ### Not built (out of scope for the MVP)
 
-Endpoints to create, change or delete dealerships, bays, technicians and service types (Flyway seeds them and the API only reads them), authentication and staff logins, SMS one-time codes and email verification, real email or SMS confirmations, rate limiting, vehicle ownership transfer and DMS/CRM integration. Also not modelled: technician shifts, leave, per-weekday hours, bay types, choosing a technician or bay, changing a booking (cancel and book again instead), several services in one appointment, a minimum notice or latest date for bookings, waiting lists, parts, prices and no-shows. The design doc covers these under assumptions (§2) or future work (§10.2), and the accepted risks of guest booking in §10.1. Packaging (a Docker image of the app and the final clean-clone check) is the next phase (`docs/implementation-plan.md`, Phase 8). A load test is planned after the MVP (design doc §10.2).
+Endpoints to create, change or delete dealerships, bays, technicians and service types (Flyway seeds them and the API only reads them), authentication and staff logins, SMS one-time codes and email verification, real email or SMS confirmations, rate limiting, vehicle ownership transfer and DMS/CRM integration. Also not modelled: technician shifts, leave, per-weekday hours, bay types, choosing a technician or bay, changing a booking (cancel and book again instead), several services in one appointment, a minimum notice or latest date for bookings, waiting lists, parts, prices and no-shows. The design doc covers these under assumptions (§2) or future work (§10.2), and the accepted risks of guest booking in §10.1. The app is packaged as a Docker image; the final review and clean-clone check are still to do (`docs/implementation-plan.md`, Phase 8). A load test is planned after the MVP (design doc §10.2).
 
 ## Tests
 

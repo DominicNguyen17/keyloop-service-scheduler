@@ -19,7 +19,7 @@ After each step, check:
 
 - **Booking confirmation:** the result, or the error code and message.
 - **Day schedule:** the assigned technician and bay.
-- **Last response:** the exact request and the API's answer, including the HTTP status and, for errors, a `traceId` that you can find in the console log.
+- **Last response:** the exact request and the API's answer, including the HTTP status and, for errors, a `traceId` that you can find in the app's log.
 
 ## 1. Basic booking
 

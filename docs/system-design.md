@@ -1,6 +1,6 @@
 # System Design: Unified Service Scheduler (Keyloop Scenario A)
 
-> **Status, 2026-12-16.** This document is the source of truth for the design. Phases 0–7 of `docs/implementation-plan.md` are built: guest booking (Phase 5), cancel by booking reference and availability (Phase 6), and observability with the API contract (Phase 7). An id-based cancel will never be built. Packaging (Phase 8) is next.
+> **Status, 2026-12-16.** This document is the source of truth for the design. Phases 0–7 of `docs/implementation-plan.md` are built: guest booking (Phase 5), cancel by booking reference and availability (Phase 6), and observability with the API contract (Phase 7). An id-based cancel will never be built. Phase 8 is in progress: the Docker packaging is done; the final review and clean-clone check are next.
 
 ## 1. Problem and scope
 
@@ -433,7 +433,7 @@ It contains no customer or vehicle data.
 | MapStruct | Generates entity ↔ DTO mappers at compile time. Type-safe, with no reflection and no hand-written mapping code. |
 | JUnit 5, AssertJ, Mockito | Standard test stack. The allocator tests need no mocks. Development is test-first (TDD). |
 | Testcontainers (PostgreSQL) | Tests run against real PostgreSQL. H2 cannot express exclusion constraints, so it would hide the very bugs we care about. |
-| Docker Compose, Maven Wrapper | One command runs PostgreSQL and the app. The build is reproducible without a local Maven install. |
+| Docker Compose, Maven Wrapper | One command runs PostgreSQL and the app. The app image is built in two stages with the Maven wrapper, so only Docker is needed, and it contains just a Java 17 runtime and the jar, run as a non-root user. Tests are not part of the image build, because Testcontainers needs Docker; they run with `./mvnw verify`. |
 
 | Google libphonenumber | Parses national and international phone numbers into E.164 for each country. Phone formats differ too much between countries (the UK and Germany are already seeded) for a hand-written regex to be correct. |
 
@@ -471,6 +471,7 @@ It contains no customer or vehicle data.
 **Health**
 - `/actuator/health` checks the database.
 - Liveness and readiness probes are enabled for container orchestrators.
+- In Docker Compose the app waits for a healthy database, and its own health check calls `/actuator/health`.
 
 ## 9. Non-functional considerations
 
