@@ -516,3 +516,20 @@ Add one entry per meaningful interaction. Keep it honest: record what the AI got
 - **Decision:** Accepted the request as given. The guide links to the README's business rules instead of repeating them.
 - **Revisions made:** the version given in chat used a date three days ahead and had not been run step by step. For the repository, Claude changed the date to 6 January 2099, so the guide does not expire and does not clash with the README's cURL examples on 5 January.
 - **Verification:** Claude sent every booking, availability, lookup and cancel step to a fresh `spring-boot:test-run` app through the API; every status, `code`, technician and bay matched. On the page itself only the Berlin time hint was checked. `ConcurrentBookingIT` was run with the guide's command: 70 tests, 0 failures.
+
+### 2026-12-18 — Missing assumption: dealership data is seeded and read-only
+- **Phase:** Docs
+- **Tool:** Claude Code (Claude Opus 5.5)
+- **Prompt:** the user asked whether the API can create a dealership, then whether that assumption is written down, because the brief says to document assumptions in the System Design Document.
+- **AI output:** the design doc stated it under scope (§1) and system boundary (§3), but not in the assumptions table (§2), and the README's "Not built" list did not mention it.
+- **Decision:** Added to both, and to future work (§10.2), because the README says everything on its "Not built" list is there. No behaviour changed.
+- **Verification:** checked against the brief, the controllers (no write endpoint for this data) and both documents.
+
+### 2026-12-18 — Assumptions audit
+- **Phase:** Docs
+- **Tool:** Claude Code (Claude Opus 5.5)
+- **Prompt:** the user asked Claude to recheck everything for assumptions that were made but not written down, and to note them.
+- **AI output:** Claude compared the brief, the booking code, the schema and the demo data with design doc §2. The behaviour was all deliberate or harmless, but many of the assumptions behind it were not stated.
+- **Decision:** Added 12 new rows to §2 (services per appointment, how far ahead, bookings per customer, who can book a vehicle, shared records, service and vehicle match, changing a booking, no free slot, after the booking, later changes to resources, price, volume) and made 8 existing rows explicit (for example, weekends and holidays count as working days, and a booking may start between the suggested 15-minute times). README "Not built" and §10.2 updated to match. No behaviour changed.
+- **Found on the way:** design doc §9 claims a partial GiST index on `(dealership_id, tstzrange)` and statement and transaction timeouts. Neither exists in the migrations or the configuration: the index had been removed in the Phase 1 and Phase 3 reviews, but the documents were never updated. Claude asked whether to correct the text or build both; the user chose to correct it. §4, §9, §10.2 and the implementation plan now say what exists.
+- **Verification:** each row was checked against the code or the schema. No tests were run, because only documentation changed.

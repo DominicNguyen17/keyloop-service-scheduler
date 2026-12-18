@@ -43,7 +43,7 @@ Tests and code come from different agents. That way the implementer cannot weake
   - A row with `end_time <= start_time` fails the check constraint.
   - A technician from dealership 2 on an appointment at dealership 1 fails the composite foreign key.
 - **Green:**
-  - `V1__init.sql`: tables, `btree_gist`, the three exclusion constraints, the check constraints, the composite foreign keys, and indexes. This includes the partial GiST index on `(dealership_id, tstzrange)`.
+  - `V1__init.sql`: tables, `btree_gist`, the three exclusion constraints, the check constraints, the composite foreign keys, and the indexes the first queries need. A planned partial GiST index on `(dealership_id, tstzrange)` was removed in review because no query needed it at this scale; it is future work (design doc §10.2).
   - JPA entities with Lombok `@Getter/@Setter/@NoArgsConstructor` (no `@Data`), plus repositories.
   - `V1_1__demo_data.sql`: two dealerships in different zones, bays, technicians with mixed skills, service types, customers and vehicles.
 - **Done when:** the constraint tests are green and the app boots with `validate` passing.

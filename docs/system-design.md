@@ -33,14 +33,15 @@ The brief leaves these points open. Each one is the assumption we made.
 
 | Topic | Assumption |
 |---|---|
-| Qualified technician | The technician works at the requested dealership, is active, and has a skill for the service type (the `technician_skill` table). Certification levels and expiry are not modelled. |
-| Service bay | Any active bay at the dealership can host any service. Bay types are not modelled. |
-| Service duration | Each service type has a fixed duration in the catalog. The server computes `end = start + duration`; the client never sends it. |
+| Qualified technician | The technician works at the requested dealership, is active, and has a skill for the service type (the `technician_skill` table). Certification levels and expiry are not modelled. A technician works at one dealership only. |
+| Service bay | Any active bay at the dealership can host any service. Bay types are not modelled. A technician and a bay are the only resources checked: parts, tools and courtesy cars are assumed to be available. |
+| Service duration | All dealerships share one catalog of service types. Each type has a fixed duration, the same at every dealership, for every vehicle and for every technician. The server computes `end = start + duration`; the client never sends it. |
 | Choosing the technician and bay | The system assigns both automatically, picking the free candidate with the lowest id so the result is deterministic. Clients do not choose. |
-| Opening hours | Each dealership has one daily `opens_at`–`closes_at` window and an IANA time zone. An appointment must start and end within that window on the same local day. |
+| Opening hours | Each dealership has one daily `opens_at`–`closes_at` window and an IANA time zone. An appointment must start and end within that window on the same local day. The window applies every day of the year: weekends and public holidays are not treated differently. |
 | Technician availability | Technicians work all of the dealership's opening hours. No rosters, breaks or leave. |
 | Time handling | The API takes ISO-8601 timestamps with an offset; a timestamp without an offset is rejected. Start times must be on a whole minute (no seconds), so the stored value always equals the requested one. Dates and start times must fall in the years 0001–9999; anything outside is a 400, because PostgreSQL's `timestamptz` cannot hold every date Java parses. Times are stored as `timestamptz` (UTC). Opening hours are checked in the dealership's zone, so daylight-saving changes are handled. |
-| Interval semantics | Intervals are half-open `[start, end)`. An appointment ending at 10:00 does not conflict with one starting at 10:00. |
+| Interval semantics | Intervals are half-open `[start, end)`. An appointment ending at 10:00 does not conflict with one starting at 10:00. No cleaning or handover time is added between jobs: the service duration is assumed to include it. |
+| Dealership data | The brief asks to book at a dealership, not to manage dealerships. Dealerships, bays, technicians, skills and service types are therefore assumed to exist already: Flyway seeds them, and the API only reads them. There are no endpoints to create, change or delete them, which would also need staff logins (out of scope, §1). |
 | Booking channel | "Replace manual booking systems" means customers book online themselves, as **guests**: they give contact details and no account or login is needed. A customer never sees other customers or their vehicles. |
 | Customer identity | The **phone number is the matching key**. It is normalised to E.164 (for example `+447400123456`) before every lookup and before it is stored. Parsing uses Google's libphonenumber: a number without a country code is read in the **dealership's country** (`dealership.country_code`), and a number with one (`+49…`) keeps it. A number that libphonenumber does not accept as valid, or whose E.164 form has more than 15 digits (libphonenumber accepts some longer German numbers), is rejected with 400 `VALIDATION_FAILED`. The message names the dealership's country only when it was used: `'07400 12' is not a valid phone number for GB (the dealership's country)`, but `'+49 123' is not a valid phone number`. If a customer with that phone number exists, that record is reused, and **its stored name and email are never overwritten** by what the booking form says. If not, a new customer is created. The phone number is **not verified** in the MVP (see §10.1). |
 | Vehicle identity | A vehicle is identified by its **registration plate**, normalised to upper case without spaces or hyphens (`ab12 cde` → `AB12CDE`). Unknown plate: a new vehicle is created and linked to the matched or new customer. Plate already linked to this customer: that vehicle is used, and its stored make and model are not overwritten. Plate linked to **a different customer**: the booking is rejected with 422 `VEHICLE_NOT_OWNED_BY_CUSTOMER`. The scheduler **never transfers ownership**. The normalised plate is the vehicle's unique key in this MVP; the VIN is optional. Plates are not permanent, which has known limits (personalised plates, plate transfers, plate reuse: see §10.1). |
@@ -49,9 +50,21 @@ The brief leaves these points open. Each one is the assumption we made.
 | Booking confirmation | The `201` response is the confirmation: booking reference, dealership, vehicle, service type, start and end time. No email or SMS is sent. The frontend shows it. |
 | Booking reference | A cryptographically random token (128 bits from `SecureRandom`, Base64url, 22 characters) is created for each booking and returned **once**, in the `201` response. Only its SHA-256 hash is stored. Customers view and cancel their booking with it; sequential appointment ids are never a public identifier. A lost reference cannot be recovered by the system (see §10.1). |
 | Vehicle double-booking | A vehicle cannot be in two confirmed appointments that overlap, at any dealership. |
-| "Real-time" | Availability is checked synchronously inside the booking transaction. Nothing is held or reserved before confirmation. |
-| Cancellation | The customer cancels with the booking reference; there is no cancel by id. Cancelling sets `status = CANCELLED`, which frees the technician and bay straight away, and the row is kept as a record. Only a `CONFIRMED` appointment that has **not started yet** can be cancelled: a cancelled one gives 409 `INVALID_STATE`, and one whose start time has passed gives 422 `APPOINTMENT_ALREADY_STARTED`, so a past appointment's record is never rewritten. |
-| Availability | Free start times are offered every 15 minutes from opening time, for one service type on one local date. A start time is listed when the whole service fits inside opening hours, it is not in the past, and a qualified technician and a bay are both free for the whole duration: the same rules as booking, minus the vehicle (which the query does not know). The list is advisory and reserves nothing. |
+| "Real-time" | Availability is checked synchronously inside the booking transaction. Nothing is held or reserved before confirmation. When several customers want the last slot, the first request to get the dealership lock wins; no customer has priority. |
+| Cancellation | The customer cancels with the booking reference; there is no cancel by id. Cancelling sets `status = CANCELLED`, which frees the technician and bay straight away, and the row is kept as a record. Only a `CONFIRMED` appointment that has **not started yet** can be cancelled: a cancelled one gives 409 `INVALID_STATE`, and one whose start time has passed gives 422 `APPOINTMENT_ALREADY_STARTED`, so a past appointment's record is never rewritten. Until then, cancelling needs no notice, has no fee and asks for no reason. |
+| Availability | Free start times are offered every 15 minutes from opening time, for one service type on one local date. A start time is listed when the whole service fits inside opening hours, it is not in the past, and a qualified technician and a bay are both free for the whole duration: the same rules as booking, minus the vehicle (which the query does not know). The list is advisory and reserves nothing. The 15-minute step only limits what is suggested: a booking may start on any whole minute, for example 09:07. |
+| Services per appointment | One appointment is for one service type, done by one technician in one bay from start to finish. Two services need two appointments, which cannot overlap because it is the same vehicle. |
+| How far ahead | A start time only has to be in the future. There is no minimum notice and no business limit on how late the date may be (only the technical limit, the year 9999), so a booking one minute from now, or decades ahead, is accepted. |
+| Bookings per customer | No limit. A customer may have several upcoming appointments, also at the same time if they are for different vehicles. |
+| Who can book a vehicle | A vehicle belongs to exactly one customer, and only that customer's phone number can book it. A family member or colleague who uses another number gets 422 `VEHICLE_NOT_OWNED_BY_CUSTOMER`. |
+| Shared customer records | All dealerships in the system belong to one group and share customer and vehicle records: a customer who booked in London is recognised in Berlin. |
+| Service and vehicle match | Any service can be booked for any vehicle. The system does not check that the service suits the car (for example, an oil change for an electric car), or that the make and model are real. |
+| Changing a booking | An appointment cannot be edited. To change the time, service or vehicle, the customer cancels and books again, so the old slot can be lost in between. |
+| When no slot is free | The 409 states the reason but suggests no other time; the client asks the availability endpoint. There is no waiting list. |
+| After the booking | The only statuses are `CONFIRMED` and `CANCELLED`. Arrival, completion, no-shows, early finishes and overruns are not recorded, so a job is assumed to take exactly its planned time. |
+| Later changes to resources | The technician and bay are fixed when the booking is confirmed. If one becomes inactive, or the opening hours change, existing appointments are not moved, cancelled or flagged; only new bookings follow the new data. |
+| Price and payment | Not part of the booking. No price is shown or stored, and no deposit is taken. |
+| Expected volume | A few dozen bookings per dealership per day. This is why bookings at one dealership may run one at a time (§5). |
 
 ## 3. Architecture
 
@@ -181,7 +194,7 @@ CONSTRAINT appointment_vehicle_no_overlap EXCLUDE USING gist
 ```
 
 - **Partial constraints.** The constraints only cover `CONFIRMED` rows, so cancelling an appointment frees its slot without any extra code.
-- **`dealership_id` on the appointment** is deliberate denormalisation. It lets the composite foreign keys check that the technician and bay belong to the dealership, and it makes the per-dealership day query cheap.
+- **`dealership_id` on the appointment** is deliberate denormalisation. It lets the composite foreign keys check that the technician and bay belong to the dealership, and it lets the per-dealership queries filter without a join.
 - **Checked in the application, not by database constraints:**
   - The technician is qualified for the service. A foreign key here would block revoking a skill from a technician who has past appointments.
   - The vehicle belongs to the customer. Ownership changes would break historical rows.
@@ -465,7 +478,7 @@ It contains no customer or vehicle data.
   1. Constraint plus bounded retry, without the lock.
   2. A read replica for availability queries.
   3. Partitioning by `dealership_id`, which is the natural shard key.
-- **Performance.** A booking is a handful of indexed queries plus one insert. A partial GiST index on `(dealership_id, tstzrange)` serves the day query. Each query does its work as one set-based statement, so there are no N+1 patterns. Statement and transaction timeouts are set.
+- **Performance.** A booking is a small, fixed number of statements. Lookups by id, phone, plate and booking reference use primary-key or unique indexes. The queries that read a dealership's appointments (the booking check, availability and the day view) have **no index of their own**: they filter the `appointment` table by dealership and time. That is fast at the expected volume (§2), but slows down as the table grows, because past appointments are kept. The index, and database timeouts, are deliberately left for later (§10.2).
 - **Reliability.**
   - The schema is versioned by Flyway and validated at startup.
   - Constraints guard against bugs and manual SQL.
@@ -501,12 +514,15 @@ These come with guest booking. Each one is accepted on purpose and has a planned
 - **Email or SMS confirmation** with a "manage your booking" link, through the transactional outbox below.
 - **Rate limiting** at the API gateway (§10.1).
 - Authentication and authorization: an OAuth2/JWT resource server, with customer accounts scoped to their own appointments, and staff logins for the day view and staff cancel.
+- Staff endpoints to manage dealerships, bays, technicians, skills and service types, once staff logins exist (seeded and read-only today, §2).
 - An `Idempotency-Key` header so clients can safely retry `POST /appointments`.
 - Technician shifts and leave, opening hours per weekday, holidays, bay types, and buffer time between jobs.
+- Rescheduling in one step, a minimum notice and a latest date for bookings, and several services in one appointment.
 - A transactional outbox that emits `AppointmentConfirmed` for notifications and DMS integration.
 - Slot holds: a `HELD` status with a TTL, for "reserve, then confirm" flows.
 - Assigning the least-loaded technician instead of the lowest id.
-- A `lock_timeout` on booking transactions, and a 503 for lock or connection-pool timeouts. Today a transaction stuck holding a dealership lock would block that dealership's bookings until it ends, and enough of them could take all pooled connections. Lock timeouts and deadlocks currently surface as a generic 500.
+- An index on `appointment` for the per-dealership queries, for example a partial GiST index on `(dealership_id, tstzrange(start_time, end_time))`, added when the load test or production data shows it is needed.
+- A `statement_timeout`, a `lock_timeout` on booking transactions, and a 503 for lock or connection-pool timeouts. Today a transaction stuck holding a dealership lock would block that dealership's bookings until it ends, and enough of them could take all pooled connections. Lock timeouts and deadlocks currently surface as a generic 500.
 - **A load (stress) test, after the MVP.** The suite proves correctness under contention (`ConcurrentBookingIT`: 20 simultaneous requests per scenario), not capacity. A small k6 or Gatling script, run by hand against the running app and kept out of `./mvnw verify`, should measure bookings per second and latency at one dealership and across dealerships, find where the per-dealership lock and the connection pool start to queue, and confirm no 500s under sustained load. Its results would decide whether the retry-based design in §5 is needed.
 
 ## 11. Testing strategy

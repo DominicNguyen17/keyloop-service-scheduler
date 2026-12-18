@@ -277,7 +277,7 @@ Step 3 needs the dealership's country, so it runs after step 2. A request with a
 
 ### Not built (out of scope for the MVP)
 
-Authentication and staff logins, SMS one-time codes and email verification, real email or SMS confirmations, rate limiting, vehicle ownership transfer and DMS/CRM integration. Also not modelled: technician shifts, leave, per-weekday hours, bay types, and choosing a technician or bay. All are listed under future work in the design doc, with the accepted risks of guest booking (§10.1). Packaging (a Docker image of the app and the final clean-clone check) is the next phase (`docs/implementation-plan.md`, Phase 8). A load test is planned after the MVP (design doc §10.2).
+Endpoints to create, change or delete dealerships, bays, technicians and service types (Flyway seeds them and the API only reads them), authentication and staff logins, SMS one-time codes and email verification, real email or SMS confirmations, rate limiting, vehicle ownership transfer and DMS/CRM integration. Also not modelled: technician shifts, leave, per-weekday hours, bay types, choosing a technician or bay, changing a booking (cancel and book again instead), several services in one appointment, a minimum notice or latest date for bookings, waiting lists, parts, prices and no-shows. The design doc covers these under assumptions (§2) or future work (§10.2), and the accepted risks of guest booking in §10.1. Packaging (a Docker image of the app and the final clean-clone check) is the next phase (`docs/implementation-plan.md`, Phase 8). A load test is planned after the MVP (design doc §10.2).
 
 ## Tests
 
