@@ -61,6 +61,7 @@ class GuestBookingApiIT {
 	private static final String OWNED_BY_ANOTHER = "Vehicle %s is registered to another customer. "
 			+ "Ownership changes are made by the dealership, not through online booking.";
 	private static final String NO_MATCH = "No appointment matches this booking reference";
+	private static final String INVALID_TEXT = "must not contain control characters, line breaks or invalid Unicode";
 
 	/** README scenario (a): a first-time guest, phone in national format, plate in lower case with a space. */
 	private static final Guest ANA = new Guest("Ana Silva", "07400 111222", "ana@example.com", "ab12 cde", "Tesla",
@@ -672,7 +673,66 @@ class GuestBookingApiIT {
 		ResultActions result = post(Guest.toJson(request));
 
 		// Then
-		result.andExpectAll(invalidField(path, "must not contain control characters"));
+		result.andExpectAll(invalidField(path, INVALID_TEXT));
+	}
+
+	/** Sent as JSON escapes, because an unpaired surrogate cannot be written as UTF-8. */
+	@ParameterizedTest(name = "{0} with {1}")
+	@CsvSource({ "customer.name, u2028", "customer.name, u0085", "customer.name, ud800", "vehicle.make, u2029",
+			"vehicle.model, ud800" })
+	void shouldReturn400WhenTextContainsUnicodeLineBreaksOrUnpairedSurrogates(String path, String escape)
+			throws Exception {
+		// Given
+		Map<String, Object> request = ANA.request(london, oilChange, START);
+		String[] parts = path.split("\\.");
+		section(request, parts[0]).put(parts[1], "Ana#Silva");
+
+		// When
+		ResultActions result = post(Guest.toJson(request).replace("#", "\\" + escape));
+
+		// Then
+		result.andExpectAll(invalidField(path, INVALID_TEXT));
+	}
+
+	@ParameterizedTest(name = "{0}")
+	@ValueSource(strings = { "customer.name", "vehicle.make", "vehicle.model" })
+	void shouldTreatUnicodeSpacesAloneAsBlank(String path) throws Exception {
+		// Given — a no-break space, an ordinary space and an ideographic space
+		Map<String, Object> request = ANA.request(london, oilChange, START);
+		String[] parts = path.split("\\.");
+		section(request, parts[0]).put(parts[1], "\u00a0 \u3000");
+
+		// When
+		ResultActions result = post(Guest.toJson(request));
+
+		// Then
+		result.andExpectAll(invalidField(path, "must not be blank"));
+	}
+
+	@Test
+	void shouldStoreNamesWithAccentsAndEmojiUnchanged() throws Exception {
+		// Given — the emoji is a valid surrogate pair
+		String name = "Zoë O’Brien-Łuk 李 😀";
+
+		// When
+		ResultActions result = post(ANA.withName(name).json(london, oilChange, START));
+
+		// Then
+		result.andExpect(status().isCreated());
+		assertThat(jdbc.queryForObject("SELECT name FROM customer WHERE phone = '+447400111222'", String.class))
+			.isEqualTo(name);
+	}
+
+	@Test
+	void shouldNotCopyTheQueryStringIntoTheLocationHeader() throws Exception {
+		// When
+		ResultActions result = perform(MockMvcRequestBuilders.post(APPOINTMENTS + "?utm_source=x")
+			.contentType(MediaType.APPLICATION_JSON)
+			.content(ANA.json(london, oilChange, START)));
+
+		// Then
+		result.andExpect(status().isCreated())
+			.andExpect(header().string("Location", endsWith(APPOINTMENTS + "/" + referenceOf(result))));
 	}
 
 	@ParameterizedTest(name = "customer.email with {0}")
@@ -688,7 +748,7 @@ class GuestBookingApiIT {
 		result.andExpect(status().isBadRequest())
 			.andExpect(jsonPath("$.code").value("VALIDATION_FAILED"))
 			.andExpect(jsonPath("$.errors[?(@.field == 'customer.email')].message",
-					hasItem("must not contain control characters")));
+					hasItem(INVALID_TEXT)));
 		assertThat(count("SELECT count(*) FROM appointment")).isEqualTo(appointmentsBefore);
 		assertNoNewCustomerOrVehicle();
 	}

@@ -21,6 +21,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
@@ -343,6 +344,23 @@ class CancelAppointmentApiIT {
 		assertThat(rows()).as("rows after a 405").isEqualTo(rowsBefore);
 	}
 
+	// ── 406: refused before anything is written ────────────────────────────
+
+	@Test
+	void shouldNotCancelWhenTheClientDoesNotAcceptJson() throws Exception {
+		// Given
+		String reference = bookCreated(london, Guest.JOHN_FOCUS, oilChange, START);
+
+		// When
+		ResultActions result = perform(
+				MockMvcRequestBuilders.post(APPOINTMENTS + "/" + reference + "/cancel").accept(MediaType.APPLICATION_XML));
+
+		// Then — the caller saw an error, so the appointment must still be CONFIRMED
+		result.andExpectAll(problem(HttpStatus.NOT_ACCEPTABLE, "NOT_ACCEPTABLE",
+				"The Accept header does not allow application/json, the only format this endpoint returns"));
+		assertThat(appointmentRow(reference)).containsEntry("status", "CONFIRMED");
+	}
+
 	// ── no echo in "no endpoint" details ───────────────────────────────────
 
 	@Test
@@ -395,6 +413,23 @@ class CancelAppointmentApiIT {
 			assertThat(response.body()).doesNotContain(reference);
 		}
 		assertThat(rows()).as("rows after a %d", response.statusCode()).isEqualTo(before);
+	}
+
+	/** Tomcat refuses these itself, before Spring and tracing run, so there is no {@code traceId}. */
+	@ParameterizedTest(name = "{0}")
+	@ValueSource(strings = { "ab%2Fcd", "ab%00cd" })
+	void shouldAnswerAProblemDetailWithoutEchoWhenTomcatRejectsTheUrl(String rawSegment) throws Exception {
+		// When
+		HttpResponse<String> response = HTTP.send(
+				HttpRequest.newBuilder(URI.create("http://localhost:" + port + APPOINTMENTS + "/" + rawSegment)).build(),
+				HttpResponse.BodyHandlers.ofString());
+
+		// Then
+		assertThat(response.statusCode()).as(response.body()).isEqualTo(400);
+		assertThat(response.headers().firstValue("Content-Type").orElse("")).startsWith("application/problem+json");
+		assertThat(JsonPath.<Map<String, Object>>read(response.body(), "$")).isEqualTo(Map.of(
+				"title", "Bad Request", "status", 400, "code", "MALFORMED_REQUEST",
+				"detail", "The server cannot process this request's URL or headers"));
 	}
 
 	// ── helpers: HTTP ──────────────────────────────────────────────────────

@@ -2,6 +2,7 @@ package com.keyloop.scheduler.customer;
 
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
@@ -30,6 +31,17 @@ class PhoneNumberNormalizerTest {
 
 		// Then
 		assertThat(e164).isEqualTo(expected);
+	}
+
+	/** libphonenumber is lenient: design doc §2 records this as an assumption, and this test pins it. */
+	@ParameterizedTest(name = "{0}")
+	@ValueSource(strings = { "07400 111222 ext 5", "call me 07400 111222", "(07400) 111-222" })
+	void shouldIgnoreAnExtensionAndTextAroundTheNumber(String raw) {
+		// When
+		String e164 = PhoneNumberNormalizer.toE164(raw, "GB");
+
+		// Then
+		assertThat(e164).isEqualTo("+447400111222");
 	}
 
 	/** The demo data must pass the same validation as a booking, or a returning demo customer could never match. */

@@ -547,3 +547,34 @@ Add one entry per meaningful interaction. Keep it honest: record what the AI got
   - Bookings survived `docker compose down` and `up`, and the app shut down cleanly.
   - In a fresh clone, the README's Compose commands worked (with other ports, because 5432 and 8080 were in use) and `clean verify` passed: 97 unit and 432 integration tests.
 - **Still to do in Phase 8:** the whole-codebase review, the README example check, and the final clean-clone check after them.
+
+### 2026-12-18 — Phase 8, part 2: final code review (findings, nothing fixed yet)
+- **Phase:** Implementation
+- **Tool:** Claude Code (Claude Opus 5.5), in the main session. The `code-reviewer` and `qa-subagent` runs the plan names were not used.
+- **Prompt:** "Start the review"
+- **AI output:** a review of the production code, schema, configuration, test page, README and design doc against the brief and the project rules. The tests were reviewed by name, and only `AppointmentApiErrorsIT` was read in full. Suspicions were tried with 24 odd requests against a throwaway Docker stack.
+- **Main finding, reproduced:** `POST /appointments` with `Accept: application/xml` answers 406, but the appointment is saved and counted as confirmed. Cancel has the same fault: it answers 406 and still cancels. The response type is only checked after the transaction has committed. No test covered 406.
+- **Smaller findings:**
+  - An id too large for a `long` in the body gives "not valid JSON" instead of naming the field.
+  - A URL Tomcat rejects itself (for example `%2F` in a reference) gets an HTML page without `code` or `traceId`.
+  - Names accept a no-break space alone and Unicode line separators, and an unpaired surrogate is stored as `?`.
+  - libphonenumber accepts text around a number and drops an extension, which no assumption mentions.
+  - A query string on the booking URL is copied into `Location`.
+- **Documentation findings:** a blank line breaks the technology table in design doc §7; §3 says controllers map DTOs, but the service does; the sequence diagram names a `NoCapacityException` that does not exist; the README has no example response for `NO_CAPACITY` or for several other errors, and no cURL command for the four other GET endpoints.
+- **Verification:** no overlap, locking or rollback fault was found by reading the code. The test suite was not run again, because no code changed.
+
+### 2026-12-18 — Phase 8, part 3: fixing the review findings
+- **Phase:** Implementation
+- **Tool:** Claude Code (Claude Opus 5.5)
+- **Prompt:** "Fix all"
+- **Red:** 22 tests failed for the expected reason. Eight of them were existing control-character cases whose message changed. Four new cases passed straight away and stay as pins: three for lenient phone parsing, one for a name with accents and an emoji.
+- **Green:**
+  - The controllers declare `produces = application/json`, so a client that does not accept JSON gets 406 before a booking or cancel runs.
+  - An id too large for 64 bits gives `dealershipId is out of range`.
+  - Tomcat's own HTML error page is replaced by the normal problem format, without a `traceId` (`TomcatErrorConfig`).
+  - Free text also refuses Unicode line breaks and unpaired surrogates, and Unicode spaces alone count as blank.
+  - `Location` no longer copies the query string.
+- **Decision:** lenient phone parsing (text around the number, extensions) was documented as an assumption and pinned by a test, not made stricter.
+- **Documentation:** the README gained cURL commands for the other GET endpoints, a `NO_CAPACITY` scenario and a table of other errors. The design doc's broken table, component roles and sequence diagram were corrected. `docs/openapi.yaml` was regenerated; only the text pattern changed.
+- **Verification:** every new README request was sent to a throwaway Docker stack and the answers copied from it. `./mvnw clean verify` passed: 100 unit and 447 integration tests.
+- **Still to do in Phase 8:** the final clean-clone check.

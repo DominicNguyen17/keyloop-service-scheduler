@@ -162,6 +162,19 @@ class AppointmentApiErrorsIT {
 		result.andExpectAll(invalidField("dealershipId", WHOLE_NUMBER));
 	}
 
+	@Test
+	void shouldNameTheFieldWhenAnIdIsTooLarge() throws Exception {
+		// Given — a whole number, but more than a 64-bit id can hold
+		String body = Guest.JOHN_FOCUS.json(london, oilChange, "2099-01-05T09:00:00Z")
+			.replace("\"dealershipId\":" + london, "\"dealershipId\":99999999999999999999");
+
+		// When
+		ResultActions result = post(body);
+
+		// Then
+		result.andExpectAll(invalidField("dealershipId", "is out of range"));
+	}
+
 	@ParameterizedTest(name = "startTime {0}")
 	@ValueSource(strings = { "2099-01-05T09:00:30Z", "2099-01-05T09:00:00.123Z" })
 	void shouldReturn400WhenStartTimeIsNotOnAWholeMinute(String startTime) throws Exception {
@@ -221,6 +234,22 @@ class AppointmentApiErrorsIT {
 		// Then
 		result.andExpectAll(problem(HttpStatus.UNSUPPORTED_MEDIA_TYPE, "UNSUPPORTED_MEDIA_TYPE",
 				"Content type text/plain is not supported; use application/json"));
+	}
+
+	@Test
+	void shouldReturn406AndBookNothingWhenTheClientDoesNotAcceptJson() throws Exception {
+		// Given — a valid booking, but the client only accepts XML
+		String body = body(london, oilChange, "\"2099-01-05T09:00:00Z\"");
+
+		// When
+		ResultActions result = perform(MockMvcRequestBuilders.post(APPOINTMENTS)
+			.contentType(MediaType.APPLICATION_JSON)
+			.accept(MediaType.APPLICATION_XML)
+			.content(body));
+
+		// Then — problem() also checks that no appointment row was written
+		result.andExpectAll(problem(HttpStatus.NOT_ACCEPTABLE, "NOT_ACCEPTABLE",
+				"The Accept header does not allow application/json, the only format this endpoint returns"));
 	}
 
 	// ── helpers ────────────────────────────────────────────────────────────

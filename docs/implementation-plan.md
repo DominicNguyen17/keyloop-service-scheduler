@@ -2,7 +2,7 @@
 
 The build follows `CLAUDE.md` (rules 1–9) and `docs/system-design.md`, which is the source of truth for the design. Every phase is **test-driven**.
 
-**Status (2026-12-18):** Phases 0–7 are built, and Phase 8 is in progress (Docker packaging done). Guest booking was approved after Phase 4, so it was inserted as **Phase 5**, before cancel. Cancel and availability moved to Phase 6, and cancel is built by booking reference only. Observability and packaging moved to Phases 7 and 8.
+**Status (2026-12-18):** Phases 0–7 are built, and Phase 8 is in progress (Docker packaging and final code review done; the clean-clone check is left). Guest booking was approved after Phase 4, so it was inserted as **Phase 5**, before cancel. Cancel and availability moved to Phase 6, and cancel is built by booking reference only. Observability and packaging moved to Phases 7 and 8.
 
 ## How every phase runs (TDD loop)
 

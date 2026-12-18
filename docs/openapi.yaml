@@ -347,12 +347,12 @@ components:
           format: email
           maxLength: 254
           minLength: 0
-          pattern: "[^\\p{Cntrl}]*"
+          pattern: "[^\\p{Cc}\\p{Zl}\\p{Zp}\\p{Cs}]*"
         name:
           type: string
           maxLength: 100
           minLength: 0
-          pattern: "[^\\p{Cntrl}]*"
+          pattern: "[^\\p{Cc}\\p{Zl}\\p{Zp}\\p{Cs}]*"
         phone:
           type: string
           maxLength: 32
@@ -490,12 +490,12 @@ components:
           type: string
           maxLength: 50
           minLength: 0
-          pattern: "[^\\p{Cntrl}]*"
+          pattern: "[^\\p{Cc}\\p{Zl}\\p{Zp}\\p{Cs}]*"
         model:
           type: string
           maxLength: 50
           minLength: 0
-          pattern: "[^\\p{Cntrl}]*"
+          pattern: "[^\\p{Cc}\\p{Zl}\\p{Zp}\\p{Cs}]*"
         registration:
           type: string
           maxLength: 20

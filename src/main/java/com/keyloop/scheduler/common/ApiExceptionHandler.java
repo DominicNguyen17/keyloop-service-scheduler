@@ -20,6 +20,7 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.web.HttpMediaTypeNotAcceptableException;
 import org.springframework.web.HttpMediaTypeNotSupportedException;
 import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
@@ -31,6 +32,7 @@ import org.springframework.web.context.request.WebRequest;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 import tools.jackson.core.JacksonException;
+import tools.jackson.core.exc.InputCoercionException;
 import tools.jackson.databind.exc.MismatchedInputException;
 
 /**
@@ -113,13 +115,15 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
 	@Override
 	protected ResponseEntity<Object> handleHttpMessageNotReadable(HttpMessageNotReadableException ex,
 			HttpHeaders headers, HttpStatusCode status, WebRequest request) {
-		if (ex.getCause() instanceof MismatchedInputException mismatch) {
-			String field = mismatch.getPath().stream()
+		if (ex.getCause() instanceof JacksonException cause) {
+			String problem = cause instanceof MismatchedInputException mismatch ? expectedFormat(mismatch.getTargetType())
+					: cause instanceof InputCoercionException ? "is out of range" : null;
+			String field = cause.getPath().stream()
 				.map(JacksonException.Reference::getPropertyName)
 				.filter(Objects::nonNull)
 				.collect(Collectors.joining("."));
-			if (!field.isEmpty()) {
-				return validationFailed(List.of(new InvalidField(field, expectedFormat(mismatch.getTargetType()))));
+			if (problem != null && !field.isEmpty()) {
+				return validationFailed(List.of(new InvalidField(field, problem)));
 			}
 		}
 		return ResponseEntity.badRequest().body(problemDetail(HttpStatus.BAD_REQUEST, "MALFORMED_REQUEST",
@@ -154,6 +158,14 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
 		String received = contentType == null ? "(none)" : contentType.getType() + "/" + contentType.getSubtype();
 		ex.getBody().setDetail("Content type %s is not supported; use application/json".formatted(received));
 		return super.handleHttpMediaTypeNotSupported(ex, headers, status, request);
+	}
+
+	@Override
+	protected ResponseEntity<Object> handleHttpMediaTypeNotAcceptable(HttpMediaTypeNotAcceptableException ex,
+			HttpHeaders headers, HttpStatusCode status, WebRequest request) {
+		ex.getBody()
+			.setDetail("The Accept header does not allow application/json, the only format this endpoint returns");
+		return super.handleHttpMediaTypeNotAcceptable(ex, headers, status, request);
 	}
 
 	/** One VALIDATION_FAILED problem for any source of field errors, with the fields in a stable order. */

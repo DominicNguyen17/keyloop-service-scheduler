@@ -2,7 +2,7 @@
 
 Spring Boot backend for Keyloop challenge Scenario A. Full design: `docs/system-design.md`, which is the **source of truth**: when this file, the README or the plan disagree with it, follow the design doc and fix the other file. Phases and their order: `docs/implementation-plan.md`. Log every meaningful AI interaction in `docs/ai-log.md`.
 
-**Current state:** Phases 0–7 are built: guest booking, cancel by booking reference, availability, and observability with the API contract (`docs/openapi.yaml`, kept in sync by `OpenApiContractIT`). Phase 8 is in progress: the Docker packaging (`Dockerfile`, `app` service in `compose.yaml`) is done; the final review and the clean-clone check are next.
+**Current state:** Phases 0–7 are built: guest booking, cancel by booking reference, availability, and observability with the API contract (`docs/openapi.yaml`, kept in sync by `OpenApiContractIT`). Phase 8 is in progress: the Docker packaging (`Dockerfile`, `app` service in `compose.yaml`) and the final code review are done; the clean-clone check is next.
 
 ## The brief (Scenario A, verbatim): every change must serve it
 
@@ -58,7 +58,7 @@ When a business question comes up, check it against these three requirements fir
 - **Booking channel:** customers book online as **guests** (contact details, no account). The client never sends a customer id or a vehicle id.
 - **Customer identity:** the phone number, normalised to **E.164** with **libphonenumber** before every lookup and every write. National numbers are read in the dealership's country (`dealership.country_code`). An invalid number is a 400 `VALIDATION_FAILED`. A matched customer is reused and **never overwritten** with the request's name or email.
 - **Vehicle identity:** the normalised **registration plate** (upper case, no spaces or hyphens) is the unique key; the VIN is optional. Unknown plate: create the vehicle for this customer. Plate of another customer: 422 `VEHICLE_NOT_OWNED_BY_CUSTOMER`. A matched vehicle is never overwritten. **Never transfer vehicle ownership**: in production that belongs to the DMS/CRM.
-- **Required fields:** customer name and phone; vehicle plate, make and model. Optional: email (blank counts as none, stored NULL), VIN (any case, stored upper case; a new plate with another vehicle's VIN is 422 `VIN_ALREADY_REGISTERED`). Length limits: name 100, email 254, make 50, model 50, phone 32, plate 20. No control characters in free text. An E.164 result over 15 digits is invalid.
+- **Required fields:** customer name and phone; vehicle plate, make and model. Optional: email (blank counts as none, stored NULL), VIN (any case, stored upper case; a new plate with another vehicle's VIN is 422 `VIN_ALREADY_REGISTERED`). Length limits: name 100, email 254, make 50, model 50, phone 32, plate 20. No control characters, line breaks or invalid Unicode in free text. An E.164 result over 15 digits is invalid.
 - **Booking reference:** 128 random bits from `SecureRandom`, Base64url, returned once in the `201`; only its SHA-256 hash is stored. Retrieval and cancel use it. **Sequential appointment ids are never a public identifier**, and no id-based cancel is ever built. A lost reference cannot be recovered in the MVP.
 - **Migrations:** applied Flyway files are never edited; schema changes go in new versions (`V2__…`).
 - **Concurrency (Option A):**

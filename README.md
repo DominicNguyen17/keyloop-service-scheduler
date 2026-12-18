@@ -76,7 +76,7 @@ Flyway creates the schema and loads demo data on startup: 2 dealerships, their b
 - `http://localhost:8080/actuator/health`: health check (`/liveness` and `/readiness` for orchestrators)
 - `http://localhost:8080/actuator/prometheus`: metrics, including `scheduler_booking_seconds` by `outcome` and `scheduler_appointments_cancelled_total`
 
-The console log is JSON (ECS format), one object per line, each with a `traceId` while a request is running. Every error response carries the same `traceId`, so an error a client reports can be found in the logs. An incoming W3C `traceparent` header is honoured. Logs never contain names, emails, phone numbers, plates, VINs or booking references.
+The console log is JSON (ECS format), one object per line, each with a `traceId` while a request is running. Every error response from the application carries the same `traceId`, so an error a client reports can be found in the logs. (A malformed URL or header that Tomcat refuses gets the same error format without a `traceId`, because tracing has not started.) An incoming W3C `traceparent` header is honoured. Logs never contain names, emails, phone numbers, plates, VINs or booking references.
 
 > **If port 5432 is already in use** (for example by a local PostgreSQL), publish the database on another port. For option 1:
 >
@@ -171,6 +171,26 @@ On an empty day this lists 39 start times, 08:00 to 17:30 local (UTC in winter).
 {"dealershipId":1,"serviceTypeId":1,"date":"2099-01-05","timeZone":"Europe/London","durationMinutes":30,"slots":[{"startTime":"2099-01-05T08:00:00Z","endTime":"2099-01-05T08:30:00Z"},{"startTime":"2099-01-05T08:15:00Z","endTime":"2099-01-05T08:45:00Z"}, ...]}
 ```
 
+#### Other read requests
+
+A booking by its reference (replace `<bookingReference>`), a dealership's day, and the reference data. In bash, use `curl` instead of `curl.exe`:
+
+```powershell
+curl.exe -i http://localhost:8080/api/v1/appointments/<bookingReference>
+```
+
+```powershell
+curl.exe -s "http://localhost:8080/api/v1/appointments?dealershipId=1&date=2099-01-05"
+```
+
+```powershell
+curl.exe -s http://localhost:8080/api/v1/dealerships
+```
+
+```powershell
+curl.exe -s http://localhost:8080/api/v1/service-types
+```
+
 #### Test scenarios
 
 Each body below is sent the same way (`-d "@b.json"` and so on). These are the exact responses from a fresh start (`./mvnw spring-boot:test-run`) after running scenario a.
@@ -217,6 +237,32 @@ The `traceId` differs on every request. The same id is on the JSON log line for 
 {"@timestamp":"2026-12-18T04:39:02.344480200Z","log":{"level":"INFO","logger":"com.keyloop.scheduler.booking.BookingService"},"process":{"pid":41884,"thread":{"name":"http-nio-8080-exec-9"}},"service":{"name":"service-scheduler"},"message":"Booking refused","traceId":"f2f33687924a73379f40898ba1f35fdf","spanId":"9f38f17d092524fb","outcome":"rejected","dealershipId":1,"serviceTypeId":1,"durationMs":38,"code":"VALIDATION_FAILED","ecs":{"version":"8.11"}}
 ```
 
+**e. No technician free.** Alice is London's only technician for a full service (type 3, 120 minutes), and scenario a booked her at 09:00:
+
+```json
+{ "dealershipId": 1, "serviceTypeId": 3, "startTime": "2099-01-05T09:00:00Z",
+  "customer": { "name": "Maria Rossi", "phone": "07400 654321" },
+  "vehicle":  { "registration": "MR68 FIA", "make": "Fiat", "model": "500" } }
+```
+
+```json
+{"detail":"No qualified technician and service bay are both free from 09:00 to 11:00 (Europe/London) on 2099-01-05 at dealership 1","status":409,"title":"Conflict","code":"NO_CAPACITY","traceId":"0a3c6d9b1974a7e05c873939426aa2ad"}
+```
+
+**Other errors.** Change `a.json` as shown and send it again:
+
+| Change | Status and `code` | `detail` |
+|---|---|---|
+| none (the same request again) | 409 `VEHICLE_ALREADY_BOOKED` | `Vehicle AB12CDE already has a confirmed appointment overlapping the requested time` |
+| `"dealershipId": 7` | 404 `NOT_FOUND` | `Dealership with id 7 does not exist` |
+| `"startTime": "2020-01-06T09:00:00Z"` | 422 `START_IN_PAST` | `Requested start time 2020-01-06T09:00:00Z is in the past` |
+| `"startTime": "2099-01-05T17:45:00Z"` | 422 `OUTSIDE_OPENING_HOURS` | `Requested time 17:45-18:15 is outside opening hours 08:00-18:00 (Europe/London)` |
+| `"startTime": "2099-01-05T11:00:00Z"`, `"registration": "ZZ99 ZZZ"`, and add `"vin": "WF0XXXGCDX1234567"` to the vehicle | 422 `VIN_ALREADY_REGISTERED` | `VIN WF0XXXGCDX1234567 is already registered to another vehicle` |
+| cut the body short: `{"dealershipId": 1,` | 400 `MALFORMED_REQUEST` | `Request body is missing or is not valid JSON` |
+| add the header `Accept: application/xml` | 406 `NOT_ACCEPTABLE` | `The Accept header does not allow application/json, the only format this endpoint returns` |
+
+Looking up or cancelling an unknown reference gives 404 `NOT_FOUND`, `No appointment matches this booking reference`. Two errors cannot be produced with the demo data: 422 `SERVICE_NOT_OFFERED` (both dealerships offer every service) and, without waiting for a booking to start, 422 `APPOINTMENT_ALREADY_STARTED`. `AppointmentApiIT` and `CancelAppointmentApiIT` cover them.
+
 #### Demo data
 
 | Customer | Phone | Vehicles (plate: make model) |
@@ -248,9 +294,9 @@ The rules the backend enforces. Each rule has a test. The reasoning behind each 
 
 **Booking as a guest**
 - **No account and no ids.** The request carries the customer's name and phone (required) and email (optional), and the car's plate, make and model (required) and VIN (optional). The client never sends a customer id or a vehicle id.
-- **Returning customers are matched by phone number.** It is normalised to E.164 with Google's libphonenumber. A number without a country code is read in the dealership's country (London `GB`, Berlin `DE`), so `07400 123456` and `+44 7400 123456` are the same customer. A matched customer's stored name and email are **never overwritten**. The phone number is **not verified** (no SMS code in the MVP).
+- **Returning customers are matched by phone number.** It is normalised to E.164 with Google's libphonenumber. A number without a country code is read in the dealership's country (London `GB`, Berlin `DE`), so `07400 123456` and `+44 7400 123456` are the same customer. A matched customer's stored name and email are **never overwritten**. The phone number is **not verified** (no SMS code in the MVP). Text around the number and an extension are ignored: `07400 123456 ext 5` is the same customer.
 - **Vehicles are identified by registration plate**, normalised to upper case without spaces or hyphens (`ab12 cde` → `AB12CDE`). An unknown plate creates a vehicle for this customer. A plate of **another customer** is rejected (422 `VEHICLE_NOT_OWNED_BY_CUSTOMER`); ownership is **never transferred**. A matched vehicle is never overwritten, and a VIN sent with it is ignored. A new plate whose VIN is already on another vehicle is rejected (422 `VIN_ALREADY_REGISTERED`). VINs are accepted in any case and stored in upper case.
-- **Input limits:** name 100, email 254, make 50, model 50, phone 32 and plate 20 characters. No control characters in name, email, make or model. A blank email counts as none. A number whose E.164 form has more than 15 digits is invalid.
+- **Input limits:** name 100, email 254, make 50, model 50, phone 32 and plate 20 characters. No control characters, line breaks or invalid Unicode in name, email, make or model, and spaces alone count as blank. A blank email counts as none. A number whose E.164 form has more than 15 digits is invalid.
 - **A rejected booking keeps nothing:** no customer or vehicle is left behind.
 - **Confirmation and booking reference:** the `201` returns a random booking reference (22 characters), the dealership, vehicle, service type and times. The reference is shown **once**; only its SHA-256 hash is stored, so **a lost reference cannot be recovered**. No email or SMS is sent. An unknown reference gives 404 `No appointment matches this booking reference`, without repeating the reference.
 
@@ -288,13 +334,13 @@ The booking checks run in this order, and the first failure is returned:
 | 8 | Vehicle has no overlapping confirmed appointment | 409 | `VEHICLE_ALREADY_BOOKED` |
 | 9 | A qualified technician and a bay are both free | 409 | `NO_CAPACITY` |
 
-Step 3 needs the dealership's country, so it runs after step 2. A request with a format error *and* an invalid phone number therefore gets two 400s in turn: first the format error, then the phone.
+Before any of these, a client whose `Accept` header does not allow JSON gets 406 `NOT_ACCEPTABLE`, and nothing is booked or cancelled. Step 3 needs the dealership's country, so it runs after step 2. A request with a format error *and* an invalid phone number therefore gets two 400s in turn: first the format error, then the phone.
 
 **Concurrent requests:** when many requests race for the last free slot, exactly one wins and the rest get the same 409 the normal check would give (`NO_CAPACITY` or `VEHICLE_ALREADY_BOOKED`). No request gets a 500, and no booking is lost. Bookings at one dealership run one at a time, while different dealerships run in parallel. The same vehicle can never be double-booked, even at two dealerships at once. First-time bookings that race with the same new phone number or plate never create a duplicate customer or vehicle. Racing cancels of one booking give one 200 and the rest 409 `INVALID_STATE`, and a cancel never waits for a booking's locks.
 
 ### Not built (out of scope for the MVP)
 
-Endpoints to create, change or delete dealerships, bays, technicians and service types (Flyway seeds them and the API only reads them), authentication and staff logins, SMS one-time codes and email verification, real email or SMS confirmations, rate limiting, vehicle ownership transfer and DMS/CRM integration. Also not modelled: technician shifts, leave, per-weekday hours, bay types, choosing a technician or bay, changing a booking (cancel and book again instead), several services in one appointment, a minimum notice or latest date for bookings, waiting lists, parts, prices and no-shows. The design doc covers these under assumptions (§2) or future work (§10.2), and the accepted risks of guest booking in §10.1. The app is packaged as a Docker image; the final review and clean-clone check are still to do (`docs/implementation-plan.md`, Phase 8). A load test is planned after the MVP (design doc §10.2).
+Endpoints to create, change or delete dealerships, bays, technicians and service types (Flyway seeds them and the API only reads them), authentication and staff logins, SMS one-time codes and email verification, real email or SMS confirmations, rate limiting, vehicle ownership transfer and DMS/CRM integration. Also not modelled: technician shifts, leave, per-weekday hours, bay types, choosing a technician or bay, changing a booking (cancel and book again instead), several services in one appointment, a minimum notice or latest date for bookings, waiting lists, parts, prices and no-shows. The design doc covers these under assumptions (§2) or future work (§10.2), and the accepted risks of guest booking in §10.1. The app is packaged as a Docker image and the final code review is done; the last clean-clone check is still to do (`docs/implementation-plan.md`, Phase 8). A load test is planned after the MVP (design doc §10.2).
 
 ## Tests
 
@@ -305,7 +351,7 @@ The suite validates the core business logic at three levels:
 | Unit (pure logic, milliseconds) | `IntervalTest`, `OpeningHoursTest`, `ResourceAllocatorTest`, `PhoneNumberNormalizerTest`, `RegistrationPlateTest`, `BookingReferenceTest` | Overlap rules, opening hours across time zones and DST, lowest-id assignment, free-slot generation; phone numbers read in the dealership's country and too-long numbers rejected; plate normalisation; booking references that are random, 22 characters and stored only as a SHA-256 hash |
 | Database constraints | `AppointmentConstraintIT`, `PersistenceMappingIT` | PostgreSQL itself rejects overlapping appointments for a technician, bay or vehicle (SQLSTATE `23P01`), **even when inserts bypass the application**. It also rejects a duplicate phone, plate, VIN or booking-reference hash (`23505`), and a phone, plate or country code that is not normalised (`23514`). The demo data is checked row by row |
 | Concurrency | `ConcurrentBookingIT`, `ConstraintBackstopApiIT` | 20 real HTTP requests released together, each scenario repeated 5 times: exact 201/409 counts and no 500s. Two deterministic tests prove the dealership lock and the vehicle lock are each required. First-time guests racing with the same new phone, plate or VIN never create a duplicate and never get a 500. When the database itself rejects an overlap, the client still gets a clean 409, and a just-created customer and vehicle are rolled back. Cancel: twenty racing cancels give one 200; a cancel racing twenty bookings never double-books; deterministic lock tests prove a cancel never waits for a booking's locks and a second cancel waits for the first |
-| API (end to end) | `GuestBookingApiIT`, `CancelAppointmentApiIT`, `AvailabilityApiIT`, `AppointmentApiIT`, `AppointmentApiErrorsIT`, `AppointmentListApiIT`, `ReferenceDataApiIT`, `UnexpectedErrorApiIT`, `ServiceSchedulerApplicationIT` | Every business rule and error above, including scenarios a–d, the order of checks, cancel, and availability (time zones, DST, a far-offset zone, and a test that books every listed quarter hour and is refused every unlisted one), with the exact status, `code` and message. Each failed request is also checked to write no appointment, customer or vehicle. No response contains an internal id |
+| API (end to end) | `GuestBookingApiIT`, `CancelAppointmentApiIT`, `AvailabilityApiIT`, `AppointmentApiIT`, `AppointmentApiErrorsIT`, `AppointmentListApiIT`, `ReferenceDataApiIT`, `UnexpectedErrorApiIT`, `ServiceSchedulerApplicationIT` | Every business rule and error above, including scenarios a–d, a 406 that books and cancels nothing, the order of checks, cancel, and availability (time zones, DST, a far-offset zone, and a test that books every listed quarter hour and is refused every unlisted one), with the exact status, `code` and message. Each failed request is also checked to write no appointment, customer or vehicle. No response contains an internal id |
 | Observability and contract | `ObservabilityApiIT`, `BookingFailureObservabilityIT`, `OpenApiContractIT`, plus cases in `UnexpectedErrorApiIT` and `ConstraintBackstopApiIT` | Each booking outcome is counted under the right `outcome` (including the database backstop and a failure after the insert); every error response, framework errors included, carries a `traceId`, and an incoming `traceparent` is kept; one JSON log line per booking with ids only; no personal data or booking reference in logs or metrics, on success and refusal paths; the OpenAPI document shows 201, JSON and the `problem+json` errors per operation, and `docs/openapi.yaml` matches it |
 
 Integration tests run against real PostgreSQL, never H2, because H2 cannot enforce exclusion constraints.
@@ -357,6 +403,7 @@ The full step-by-step record is in [`docs/ai-log.md`](docs/ai-log.md). This sect
 - **Two reviews, one red/green round.** After Phase 5 went green, `code-reviewer` and `qa-subagent` reviewed it in parallel. Their findings became new tests first. 25 of them failed and were then fixed: two 500s, unbounded input echoed in errors, a blank email stored as `''`, and a misleading country in phone errors. The rest passed straight away and stay as regression pins: three races, order-of-checks pairs, and the 404 that must not echo a booking reference.
 - **Phase 6 had the same loop.** Reviewers found that a date such as `+999999999-12-31` gave a 500 on availability, on the day view and on booking, and that a "method not supported" error repeated a booking reference from the URL. Both became failing tests, then fixes. QA also noticed that the design doc wrongly said a booking waits for an uncommitted cancel; a deterministic test showed it answers 409 at once, and the doc was corrected.
 - **Phase 7: tests caught two of the AI's own mistakes.** Claude planned to silence a Hibernate ERROR line for handled constraint conflicts. A test showed Boot 4.2 never logs one, so nothing was added. A test meant to prove PostgreSQL's row detail stays out of the logs put the personal data in the SQL text itself, so no fix could ever make it pass. It was rewritten to use bind parameters, as production does. Reviewers also found that the generated `docs/openapi.yaml` documented a booking as 200 with no error responses; it now shows 201, the `problem+json` errors per operation, and an example that a test proves actually books.
+- **The final review still found a bug.** With every test green, Claude reviewed the finished code and sent odd requests to a running copy. A booking sent with `Accept: application/xml` got a 406 error but was saved anyway, and a cancel did the same. The tests and reviews of the earlier phases had missed it. It became a failing test first, then a one-line fix per controller, along with the smaller findings.
 - **Honest log.** Mistakes are kept visible. One example: an AI summary that understated a review blocker was corrected in the log, with a note explaining the correction.
 
 ### Quality: how I ensured the final quality
