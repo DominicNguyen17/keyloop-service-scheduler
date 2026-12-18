@@ -10,6 +10,7 @@ The backend is the deliverable. A small test-harness UI is included to try it ou
 |---|---|
 | [`docs/system-design.md`](docs/system-design.md) | System Design Document, the source of truth for the design: assumptions, system boundary, architecture and data flow diagrams, data model, API, open risks, technology choices, observability, GenAI use |
 | [`docs/implementation-plan.md`](docs/implementation-plan.md) | The phased TDD plan and the requirement → test traceability table |
+| [`docs/manual-testing.md`](docs/manual-testing.md) | Step-by-step manual test guide for the test page, with the expected result of each step |
 | [`docs/ai-log.md`](docs/ai-log.md) | A record of every meaningful AI interaction: prompts, decisions, and what was revised |
 
 **Stack:** Java 17, Spring Boot 4.2, Spring Data JPA, PostgreSQL 17, Flyway, Lombok, MapStruct, Google libphonenumber, Spring Boot Actuator, Micrometer (Prometheus registry; tracing through the OpenTelemetry bridge, with no exporter), springdoc-openapi, JUnit 5, Testcontainers, Docker Compose, Maven wrapper.
@@ -84,6 +85,10 @@ The console log is JSON (ECS format), one object per line, each with a `traceId`
 | `DB_URL` | `jdbc:postgresql://localhost:5432/scheduler` | application |
 | `DB_USERNAME` / `DB_PASSWORD` | `scheduler` / `scheduler` | application |
 | `POSTGRES_PORT` | `5432` | `compose.yaml` |
+
+### Test manually
+
+To test the application by hand, follow [`docs/manual-testing.md`](docs/manual-testing.md). It gives the exact values to enter on the test page and the result to expect for booking, conflicts, vehicle ownership, cancelling and time zones.
 
 ### Try the API with cURL
 

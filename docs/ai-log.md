@@ -507,3 +507,12 @@ Add one entry per meaningful interaction. Keep it honest: record what the AI got
     - the scrape showed the outcome series;
     - Swagger UI redirected to the UI and booked a guest (201).
   - Swagger UI's generated request example was gibberish (built from the validation patterns). Claude added a third small red/green round: a test POSTs the documented example and expects 201, and the example is README scenario a.
+
+### 2026-12-18 — Manual test guide
+- **Phase:** Docs
+- **Tool:** Claude Code (Claude Opus 5.5)
+- **Prompt:** the user asked Claude to start the app for manual testing and to explain how to test it, then to save the instructions in a markdown file and link it from the README.
+- **AI output:** `docs/manual-testing.md` (steps with exact values and expected results) and a "Test manually" section in the README.
+- **Decision:** Accepted the request as given. The guide links to the README's business rules instead of repeating them.
+- **Revisions made:** the version given in chat used a date three days ahead and had not been run step by step. For the repository, Claude changed the date to 6 January 2099, so the guide does not expire and does not clash with the README's cURL examples on 5 January.
+- **Verification:** Claude sent every booking, availability, lookup and cancel step to a fresh `spring-boot:test-run` app through the API; every status, `code`, technician and bay matched. On the page itself only the Berlin time hint was checked. `ConcurrentBookingIT` was run with the guide's command: 70 tests, 0 failures.
