@@ -1,0 +1,518 @@
+openapi: 3.1.0
+info:
+  description: Guest booking of service appointments with real-time technician and
+    service bay availability.
+  title: Keyloop Unified Service Scheduler API
+  version: v0
+servers:
+- description: Generated server url
+  url: http://localhost
+paths:
+  /api/v1/appointments:
+    get:
+      operationId: dayView
+      parameters:
+      - in: query
+        name: dealershipId
+        required: true
+        schema:
+          type: integer
+          format: int64
+      - in: query
+        name: date
+        required: true
+        schema:
+          type: string
+          format: date
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/DayViewAppointment"
+          description: "Appointments starting on the date, without customer data"
+        "400":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ApiProblem"
+          description: Missing or invalid dealershipId or date
+        "404":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ApiProblem"
+          description: Unknown dealership
+      tags:
+      - appointment-controller
+    post:
+      operationId: book
+      requestBody:
+        content:
+          application/json:
+            examples:
+              New guest:
+                description: New guest
+                value:
+                  dealershipId: 1
+                  serviceTypeId: 1
+                  startTime: 2099-01-05T09:00:00Z
+                  customer:
+                    name: Ana Silva
+                    phone: 07400 111222
+                    email: ana@example.com
+                  vehicle:
+                    registration: AB12 CDE
+                    make: Tesla
+                    model: Model 3
+            schema:
+              $ref: "#/components/schemas/BookAppointmentRequest"
+        required: true
+      responses:
+        "201":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BookingConfirmation"
+          description: Booked; the booking reference is shown only here
+          headers:
+            Location:
+              description: URL of the new booking
+              style: simple
+        "400":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ApiProblem"
+          description: "Invalid fields, e.g. a phone number that is not valid"
+        "404":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ApiProblem"
+          description: Unknown dealership or service type
+        "409":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ApiProblem"
+          description: NO_CAPACITY or VEHICLE_ALREADY_BOOKED
+        "422":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ApiProblem"
+          description: "A business rule refuses it, e.g. START_IN_PAST"
+      tags:
+      - appointment-controller
+  /api/v1/appointments/{reference}:
+    get:
+      operationId: getByReference
+      parameters:
+      - in: path
+        name: reference
+        required: true
+        schema:
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BookingConfirmation"
+          description: The booking
+        "404":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ApiProblem"
+          description: No appointment matches this booking reference
+      tags:
+      - appointment-controller
+  /api/v1/appointments/{reference}/cancel:
+    post:
+      operationId: cancel
+      parameters:
+      - in: path
+        name: reference
+        required: true
+        schema:
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BookingConfirmation"
+          description: Cancelled
+        "404":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ApiProblem"
+          description: No appointment matches this booking reference
+        "409":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ApiProblem"
+          description: "INVALID_STATE: the appointment is not CONFIRMED"
+        "422":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ApiProblem"
+          description: APPOINTMENT_ALREADY_STARTED
+      tags:
+      - appointment-controller
+  /api/v1/dealerships:
+    get:
+      operationId: listDealerships
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/DealershipResponse"
+          description: OK
+      tags:
+      - dealership-controller
+  /api/v1/dealerships/{dealershipId}/availability:
+    get:
+      operationId: availability
+      parameters:
+      - in: path
+        name: dealershipId
+        required: true
+        schema:
+          type: integer
+          format: int64
+      - in: query
+        name: serviceTypeId
+        required: true
+        schema:
+          type: integer
+          format: int64
+      - in: query
+        name: date
+        required: true
+        schema:
+          type: string
+          format: date
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AvailabilityResponse"
+          description: Free start times on the date
+        "400":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ApiProblem"
+          description: Missing or invalid serviceTypeId or date
+        "404":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ApiProblem"
+          description: Unknown dealership or service type
+        "422":
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ApiProblem"
+          description: SERVICE_NOT_OFFERED at this dealership
+      tags:
+      - availability-controller
+  /api/v1/service-types:
+    get:
+      operationId: listServiceTypes
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ServiceTypeResponse"
+          description: OK
+      tags:
+      - dealership-controller
+components:
+  schemas:
+    ApiProblem:
+      type: object
+      description: RFC 9457 problem with this API's extension members
+      properties:
+        code:
+          type: string
+          description: "Stable error code, e.g. NO_CAPACITY or VALIDATION_FAILED"
+        detail:
+          type: string
+        errors:
+          type: array
+          description: One entry per invalid field; only for VALIDATION_FAILED
+          items:
+            $ref: "#/components/schemas/InvalidField"
+        instance:
+          type: string
+          format: uri
+        status:
+          type: integer
+          format: int32
+        title:
+          type: string
+        traceId:
+          type: string
+          description: "Trace id of the request, to find it in the logs"
+        type:
+          type: string
+          format: uri
+    AvailabilityResponse:
+      type: object
+      properties:
+        date:
+          type: string
+          format: date
+        dealershipId:
+          type: integer
+          format: int64
+        durationMinutes:
+          type: integer
+          format: int32
+        serviceTypeId:
+          type: integer
+          format: int64
+        slots:
+          type: array
+          items:
+            $ref: "#/components/schemas/Slot"
+        timeZone:
+          type: string
+    BookAppointmentRequest:
+      type: object
+      properties:
+        customer:
+          $ref: "#/components/schemas/CustomerDetails"
+        dealershipId:
+          type: integer
+          format: int64
+        serviceTypeId:
+          type: integer
+          format: int64
+        startTime:
+          type: string
+          format: date-time
+        vehicle:
+          $ref: "#/components/schemas/VehicleDetails"
+      required:
+      - customer
+      - dealershipId
+      - serviceTypeId
+      - startTime
+      - vehicle
+    BookingConfirmation:
+      type: object
+      properties:
+        bookingReference:
+          type: string
+        dealership:
+          $ref: "#/components/schemas/DealershipSummary"
+        endTime:
+          type: string
+          format: date-time
+        serviceType:
+          $ref: "#/components/schemas/ServiceTypeResponse"
+        startTime:
+          type: string
+          format: date-time
+        status:
+          type: string
+          enum:
+          - CONFIRMED
+          - CANCELLED
+        vehicle:
+          $ref: "#/components/schemas/VehicleSummary"
+    CustomerDetails:
+      type: object
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 254
+          minLength: 0
+          pattern: "[^\\p{Cntrl}]*"
+        name:
+          type: string
+          maxLength: 100
+          minLength: 0
+          pattern: "[^\\p{Cntrl}]*"
+        phone:
+          type: string
+          maxLength: 32
+          minLength: 0
+      required:
+      - name
+      - phone
+    DayViewAppointment:
+      type: object
+      properties:
+        endTime:
+          type: string
+          format: date-time
+        serviceBay:
+          $ref: "#/components/schemas/ServiceBaySummary"
+        serviceType:
+          $ref: "#/components/schemas/ServiceTypeResponse"
+        startTime:
+          type: string
+          format: date-time
+        status:
+          type: string
+          enum:
+          - CONFIRMED
+          - CANCELLED
+        technician:
+          $ref: "#/components/schemas/TechnicianSummary"
+    DealershipResponse:
+      type: object
+      properties:
+        closesAt:
+          type: string
+          format: time-local
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        opensAt:
+          type: string
+          format: time-local
+        serviceBays:
+          type: array
+          items:
+            $ref: "#/components/schemas/ServiceBayResponse"
+        technicians:
+          type: array
+          items:
+            $ref: "#/components/schemas/TechnicianResponse"
+        timeZone:
+          type: string
+    DealershipSummary:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        timeZone:
+          type: string
+    InvalidField:
+      type: object
+      properties:
+        field:
+          type: string
+        message:
+          type: string
+    ServiceBayResponse:
+      type: object
+      properties:
+        active:
+          type: boolean
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+    ServiceBaySummary:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+    ServiceTypeResponse:
+      type: object
+      properties:
+        code:
+          type: string
+        durationMinutes:
+          type: integer
+          format: int32
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+    Slot:
+      type: object
+      properties:
+        endTime:
+          type: string
+          format: date-time
+        startTime:
+          type: string
+          format: date-time
+    TechnicianResponse:
+      type: object
+      properties:
+        active:
+          type: boolean
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        skills:
+          type: array
+          items:
+            type: string
+    TechnicianSummary:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+    VehicleDetails:
+      type: object
+      properties:
+        make:
+          type: string
+          maxLength: 50
+          minLength: 0
+          pattern: "[^\\p{Cntrl}]*"
+        model:
+          type: string
+          maxLength: 50
+          minLength: 0
+          pattern: "[^\\p{Cntrl}]*"
+        registration:
+          type: string
+          maxLength: 20
+          minLength: 0
+        vin:
+          type: string
+          pattern: "[A-HJ-NPR-Za-hj-npr-z0-9]{17}"
+      required:
+      - make
+      - model
+      - registration
+    VehicleSummary:
+      type: object
+      properties:
+        make:
+          type: string
+        model:
+          type: string
+        registration:
+          type: string

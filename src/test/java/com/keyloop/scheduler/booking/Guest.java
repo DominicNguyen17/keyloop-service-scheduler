@@ -14,7 +14,7 @@ import tools.jackson.databind.json.JsonMapper;
  * The constants are the demo data (V2_1) exactly as stored: E.164 phones and normalised plates. They are sent
  * with the stored name and email and no VIN, so a booking with them changes nothing but the appointment table.
  */
-record Guest(String name, String phone, String email, String registration, String make, String model, String vin) {
+public record Guest(String name, String phone, String email, String registration, String make, String model, String vin) {
 
 	static final Guest JOHN_FOCUS = new Guest("John Carter", "+447400123456", "john.carter@example.com",
 			"LD19KXP", "Ford", "Focus", null);
@@ -103,7 +103,7 @@ record Guest(String name, String phone, String email, String registration, Strin
 	 * Deletes every appointment and every customer and vehicle that is not demo data, so guests created by one
 	 * test never match in the next. Tests are not {@code @Transactional}: the server's own threads write the rows.
 	 */
-	static void deleteBookingsAndGuests(JdbcTemplate jdbc) {
+	public static void deleteBookingsAndGuests(JdbcTemplate jdbc) {
 		jdbc.update("DELETE FROM appointment");
 		jdbc.update("DELETE FROM vehicle WHERE registration NOT IN ('LD19KXP', 'LD21JGX', 'MR68FIA', 'BLF1234', 'BLF5678')");
 		jdbc.update("DELETE FROM customer WHERE phone NOT IN ('+447400123456', '+447400654321', '+4915123456789')");

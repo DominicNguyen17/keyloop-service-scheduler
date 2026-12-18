@@ -12,7 +12,7 @@ The backend is the deliverable. A small test-harness UI is included to try it ou
 | [`docs/implementation-plan.md`](docs/implementation-plan.md) | The phased TDD plan and the requirement → test traceability table |
 | [`docs/ai-log.md`](docs/ai-log.md) | A record of every meaningful AI interaction: prompts, decisions, and what was revised |
 
-**Stack:** Java 17, Spring Boot 4.2, Spring Data JPA, PostgreSQL 17, Flyway, Lombok, MapStruct, Google libphonenumber, JUnit 5, Testcontainers, Docker Compose, Maven wrapper.
+**Stack:** Java 17, Spring Boot 4.2, Spring Data JPA, PostgreSQL 17, Flyway, Lombok, MapStruct, Google libphonenumber, Spring Boot Actuator, Micrometer (Prometheus registry; tracing through the OpenTelemetry bridge, with no exporter), springdoc-openapi, JUnit 5, Testcontainers, Docker Compose, Maven wrapper.
 
 ## Build, run and test
 
@@ -36,6 +36,12 @@ To run only the fast unit tests:
 ./mvnw test
 ```
 
+The API contract is committed as `docs/openapi.yaml`, and `OpenApiContractIT` fails when it no longer matches the code. After an intended API change, regenerate it (the quotes are needed in PowerShell):
+
+```powershell
+./mvnw verify "-Dtest=NONE" "-Dsurefire.failIfNoSpecifiedTests=false" "-Dit.test=OpenApiContractIT" "-Dopenapi.write=true"
+```
+
 ### Run the application
 
 **Option 1: one command, no setup.** This starts the app with a throwaway PostgreSQL in Docker through Testcontainers. Data is lost when you stop it.
@@ -57,7 +63,11 @@ docker compose up -d
 Flyway creates the schema and loads demo data on startup: 2 dealerships, their bays and technicians with skills, 4 service types, and 3 customers with 5 vehicles (phone numbers and plates are listed under [Demo data](#demo-data)). Then open:
 
 - `http://localhost:8080/`: the frontend test harness
-- `http://localhost:8080/actuator/health`: health check
+- `http://localhost:8080/swagger-ui.html`: Swagger UI, the API client stub (the contract is also committed as [`docs/openapi.yaml`](docs/openapi.yaml))
+- `http://localhost:8080/actuator/health`: health check (`/liveness` and `/readiness` for orchestrators)
+- `http://localhost:8080/actuator/prometheus`: metrics, including `scheduler_booking_seconds` by `outcome` and `scheduler_appointments_cancelled_total`
+
+The console log is JSON (ECS format), one object per line, each with a `traceId` while a request is running. Every error response carries the same `traceId`, so an error a client reports can be found in the logs. An incoming W3C `traceparent` header is honoured. Logs never contain names, emails, phone numbers, plates, VINs or booking references.
 
 > **If port 5432 is already in use** (for example by a local PostgreSQL), use another port for both the database and the app:
 >
@@ -120,7 +130,7 @@ curl -i -X POST http://localhost:8080/api/v1/appointments/<bookingReference>/can
 The response is `200` with the confirmation and `"status":"CANCELLED"`; the slot is free again at once. Cancelling again gives:
 
 ```json
-{"detail":"This appointment is already CANCELLED","status":409,"title":"Conflict","code":"INVALID_STATE"}
+{"detail":"This appointment is already CANCELLED","status":409,"title":"Conflict","code":"INVALID_STATE","traceId":"0558a9cc9b457a4f6f610b87e9ca64f4"}
 ```
 
 Free start times for an oil change at Keyloop London on 5 January 2099:
@@ -162,7 +172,7 @@ Each body below is sent the same way (`-d "@b.json"` and so on). These are the e
 ```
 
 ```json
-{"detail":"Vehicle LD19KXP is registered to another customer. Ownership changes are made by the dealership, not through online booking.","status":422,"title":"Unprocessable Content","code":"VEHICLE_NOT_OWNED_BY_CUSTOMER"}
+{"detail":"Vehicle LD19KXP is registered to another customer. Ownership changes are made by the dealership, not through online booking.","status":422,"title":"Unprocessable Content","code":"VEHICLE_NOT_OWNED_BY_CUSTOMER","traceId":"96fda9fa3994a030b7519b5051cf4cfe"}
 ```
 
 Nothing is written: no customer, vehicle or appointment.
@@ -176,7 +186,13 @@ Nothing is written: no customer, vehicle or appointment.
 ```
 
 ```json
-{"detail":"Request has invalid fields: customer.phone '12345' is not a valid phone number for GB (the dealership's country)","status":400,"title":"Bad Request","code":"VALIDATION_FAILED","errors":[{"field":"customer.phone","message":"'12345' is not a valid phone number for GB (the dealership's country)"}]}
+{"detail":"Request has invalid fields: customer.phone '12345' is not a valid phone number for GB (the dealership's country)","status":400,"title":"Bad Request","code":"VALIDATION_FAILED","traceId":"f2f33687924a73379f40898ba1f35fdf","errors":[{"field":"customer.phone","message":"'12345' is not a valid phone number for GB (the dealership's country)"}]}
+```
+
+The `traceId` differs on every request. The same id is on the JSON log line for that booking:
+
+```json
+{"@timestamp":"2026-12-18T04:39:02.344480200Z","log":{"level":"INFO","logger":"com.keyloop.scheduler.booking.BookingService"},"process":{"pid":41884,"thread":{"name":"http-nio-8080-exec-9"}},"service":{"name":"service-scheduler"},"message":"Booking refused","traceId":"f2f33687924a73379f40898ba1f35fdf","spanId":"9f38f17d092524fb","outcome":"rejected","dealershipId":1,"serviceTypeId":1,"durationMs":38,"code":"VALIDATION_FAILED","ecs":{"version":"8.11"}}
 ```
 
 #### Demo data
@@ -256,7 +272,7 @@ Step 3 needs the dealership's country, so it runs after step 2. A request with a
 
 ### Not built (out of scope for the MVP)
 
-Authentication and staff logins, SMS one-time codes and email verification, real email or SMS confirmations, rate limiting, vehicle ownership transfer and DMS/CRM integration. Also not modelled: technician shifts, leave, per-weekday hours, bay types, and choosing a technician or bay. All are listed under future work in the design doc, with the accepted risks of guest booking (§10.1). Observability and packaging are the next phases (`docs/implementation-plan.md`, Phases 7–8).
+Authentication and staff logins, SMS one-time codes and email verification, real email or SMS confirmations, rate limiting, vehicle ownership transfer and DMS/CRM integration. Also not modelled: technician shifts, leave, per-weekday hours, bay types, and choosing a technician or bay. All are listed under future work in the design doc, with the accepted risks of guest booking (§10.1). Packaging (a Docker image of the app and the final clean-clone check) is the next phase (`docs/implementation-plan.md`, Phase 8). A load test is planned after the MVP (design doc §10.2).
 
 ## Tests
 
@@ -268,6 +284,7 @@ The suite validates the core business logic at three levels:
 | Database constraints | `AppointmentConstraintIT`, `PersistenceMappingIT` | PostgreSQL itself rejects overlapping appointments for a technician, bay or vehicle (SQLSTATE `23P01`), **even when inserts bypass the application**. It also rejects a duplicate phone, plate, VIN or booking-reference hash (`23505`), and a phone, plate or country code that is not normalised (`23514`). The demo data is checked row by row |
 | Concurrency | `ConcurrentBookingIT`, `ConstraintBackstopApiIT` | 20 real HTTP requests released together, each scenario repeated 5 times: exact 201/409 counts and no 500s. Two deterministic tests prove the dealership lock and the vehicle lock are each required. First-time guests racing with the same new phone, plate or VIN never create a duplicate and never get a 500. When the database itself rejects an overlap, the client still gets a clean 409, and a just-created customer and vehicle are rolled back. Cancel: twenty racing cancels give one 200; a cancel racing twenty bookings never double-books; deterministic lock tests prove a cancel never waits for a booking's locks and a second cancel waits for the first |
 | API (end to end) | `GuestBookingApiIT`, `CancelAppointmentApiIT`, `AvailabilityApiIT`, `AppointmentApiIT`, `AppointmentApiErrorsIT`, `AppointmentListApiIT`, `ReferenceDataApiIT`, `UnexpectedErrorApiIT`, `ServiceSchedulerApplicationIT` | Every business rule and error above, including scenarios a–d, the order of checks, cancel, and availability (time zones, DST, a far-offset zone, and a test that books every listed quarter hour and is refused every unlisted one), with the exact status, `code` and message. Each failed request is also checked to write no appointment, customer or vehicle. No response contains an internal id |
+| Observability and contract | `ObservabilityApiIT`, `BookingFailureObservabilityIT`, `OpenApiContractIT`, plus cases in `UnexpectedErrorApiIT` and `ConstraintBackstopApiIT` | Each booking outcome is counted under the right `outcome` (including the database backstop and a failure after the insert); every error response, framework errors included, carries a `traceId`, and an incoming `traceparent` is kept; one JSON log line per booking with ids only; no personal data or booking reference in logs or metrics, on success and refusal paths; the OpenAPI document shows 201, JSON and the `problem+json` errors per operation, and `docs/openapi.yaml` matches it |
 
 Integration tests run against real PostgreSQL, never H2, because H2 cannot enforce exclusion constraints.
 
@@ -317,6 +334,7 @@ The full step-by-step record is in [`docs/ai-log.md`](docs/ai-log.md). This sect
 - **Claims checked against the real library, not taken on trust.** In Phase 5 the AI first picked UK "drama" numbers (`07700 900xxx`) as demo phones. Running them through libphonenumber before any test was written showed they are rejected as invalid, so the docs were changed first. Later a reviewer suspected that a valid long German number would cause a 500. The same check confirmed it (`030 1234567890123` is valid but 18 characters in E.164), and it became a failing test before the fix.
 - **Two reviews, one red/green round.** After Phase 5 went green, `code-reviewer` and `qa-subagent` reviewed it in parallel. Their findings became new tests first. 25 of them failed and were then fixed: two 500s, unbounded input echoed in errors, a blank email stored as `''`, and a misleading country in phone errors. The rest passed straight away and stay as regression pins: three races, order-of-checks pairs, and the 404 that must not echo a booking reference.
 - **Phase 6 had the same loop.** Reviewers found that a date such as `+999999999-12-31` gave a 500 on availability, on the day view and on booking, and that a "method not supported" error repeated a booking reference from the URL. Both became failing tests, then fixes. QA also noticed that the design doc wrongly said a booking waits for an uncommitted cancel; a deterministic test showed it answers 409 at once, and the doc was corrected.
+- **Phase 7: tests caught two of the AI's own mistakes.** Claude planned to silence a Hibernate ERROR line for handled constraint conflicts. A test showed Boot 4.2 never logs one, so nothing was added. A test meant to prove PostgreSQL's row detail stays out of the logs put the personal data in the SQL text itself, so no fix could ever make it pass. It was rewritten to use bind parameters, as production does. Reviewers also found that the generated `docs/openapi.yaml` documented a booking as 200 with no error responses; it now shows 201, the `problem+json` errors per operation, and an example that a test proves actually books.
 - **Honest log.** Mistakes are kept visible. One example: an AI summary that understated a review blocker was corrected in the log, with a note explaining the correction.
 
 ### Quality: how I ensured the final quality

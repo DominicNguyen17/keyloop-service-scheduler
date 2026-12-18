@@ -57,7 +57,7 @@ public record BookAppointmentRequest(
 			@Pattern(regexp = NO_CONTROL_CHARACTERS, message = NO_CONTROL_CHARACTERS_MESSAGE) String make,
 			@NotBlank @Size(max = 50, message = AT_MOST)
 			@Pattern(regexp = NO_CONTROL_CHARACTERS, message = NO_CONTROL_CHARACTERS_MESSAGE) String model,
-			@Pattern(regexp = "[A-HJ-NPR-Z0-9]{17}", flags = Pattern.Flag.CASE_INSENSITIVE,
+			@Pattern(regexp = "[A-HJ-NPR-Za-hj-npr-z0-9]{17}",
 					message = "must be 17 letters and digits (no I, O or Q)") String vin) {
 	}
 

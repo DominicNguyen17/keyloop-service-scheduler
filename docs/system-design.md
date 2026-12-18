@@ -1,6 +1,6 @@
 # System Design: Unified Service Scheduler (Keyloop Scenario A)
 
-> **Status, 2026-12-16.** This document is the source of truth for the design. Phases 0–6 of `docs/implementation-plan.md` are built: guest booking (Phase 5), and cancel by booking reference and availability (Phase 6). An id-based cancel will never be built. Observability and packaging (Phases 7–8) are next.
+> **Status, 2026-12-16.** This document is the source of truth for the design. Phases 0–7 of `docs/implementation-plan.md` are built: guest booking (Phase 5), cancel by booking reference and availability (Phase 6), and observability with the API contract (Phase 7). An id-based cancel will never be built. Packaging (Phase 8) is next.
 
 ## 1. Problem and scope
 
@@ -431,22 +431,29 @@ It contains no customer or vehicle data.
 **Logging**
 - Spring Boot structured logging writes JSON to stdout.
 - Every line carries `traceId`/`spanId` from Micrometer Tracing. An incoming W3C `traceparent` header is honoured.
-- The trace id is returned in every `ProblemDetail`, so a support ticket links straight to the logs.
-- One INFO line per booking outcome, with `appointmentId`, `dealershipId`, `serviceType`, `technicianId`, `bayId`, `outcome` and `durationMs`.
-- No personal data in logs: ids only, never names, emails, phone numbers, plates or VINs.
+- The trace id is returned in every `ProblemDetail` as `traceId` (32 lowercase hex characters), including framework errors such as 404 "no endpoint" and 405, so a support ticket links straight to the logs. With an incoming `traceparent`, it is that trace's id.
+- One INFO line per booking that reaches the service, with `outcome`, `dealershipId`, `serviceTypeId` and `durationMs`; a confirmed booking adds `appointmentId`, `technicianId` and `bayId`, and a refused one adds the error `code`. These are structured key-value fields, not text in the message. A request that fails Bean Validation never reaches the service and is counted only by `http.server.requests`.
+- No personal data in logs: ids only, never names, emails, phone numbers, plates or VINs. The PostgreSQL driver is told not to put the server's error detail (which can quote a whole row) in exception messages (`logServerErrorDetail=false`). An unexpected failure is still logged with its stack trace by the error handler; a handled constraint conflict (the 409 backstop) logs no ERROR line.
+- The booking metric and log line are written after the confirmation is mapped, inside the transaction. A failure at commit itself (rare) would still count as confirmed.
 - Never log a booking reference. Paths that contain one are logged only in templated form (`/appointments/{reference}`), which is what Micrometer's `uri` tag already does.
 
 **Metrics** at `/actuator/prometheus`:
 
 | Metric | Type | Use |
 |---|---|---|
-| `scheduler.booking` | timer, tag `outcome` (confirmed / no_capacity / rejected / conflict) | Booking latency SLO and outcome rates. A rising `no_capacity` share is the business signal that a dealership needs more capacity. |
-| `scheduler.appointments.cancelled` | counter | Cancellation churn |
+| `scheduler.booking` | timer, tag `outcome`: `confirmed` (201), `no_capacity` (409 `NO_CAPACITY`), `conflict` (409 `VEHICLE_ALREADY_BOOKED`), `rejected` (a 404, a 400 raised by the service such as an invalid phone, or any 422), `error` (an unexpected failure) | Booking latency SLO (histogram buckets at 100 ms, 250 ms, 500 ms, 1 s and 2 s) and outcome rates. Every outcome series exists at 0 from startup. A rising `no_capacity` share is the business signal that a dealership needs more capacity. |
+| `scheduler.appointments.cancelled` | counter, one per successful cancel | Cancellation churn |
 | `http.server.requests`, `hikaricp.connections.*`, `jvm.*` | auto | Golden signals and connection-pool saturation |
 
 **Tracing**
 - Micrometer Tracing with the OpenTelemetry bridge.
-- The sampling rate is configurable. Spans can be exported over OTLP to any collector when one exists; nothing is bundled.
+- The sampling rate is configurable (`management.tracing.sampling.probability`, 1.0). Spans can be exported over OTLP to any collector when one exists; export is off by default and nothing is bundled.
+- **Before adding an exporter**, mask the `http.url` span attribute: it holds the raw request URI, which for a lookup or cancel contains the booking reference.
+
+**API contract**
+- springdoc generates the OpenAPI document at `/v3/api-docs` and serves Swagger UI at `/swagger-ui.html`, which is the client stub.
+- The document shows the real status codes (201 with `Location` for a booking), JSON media types, and for each operation its error statuses as `application/problem+json` with `code`, `traceId` and `errors`.
+- `docs/openapi.yaml` is the committed copy. A test compares it with what the running code generates (ignoring `servers`), so the file cannot drift from the API.
 
 **Health**
 - `/actuator/health` checks the database.
@@ -482,7 +489,7 @@ These come with guest booking. Each one is accepted on purpose and has a planned
 | **No rate limiting** | Scripts can create many customers, vehicles and bookings, fill a dealership's capacity, or probe plates. Guessing booking references is not a practical risk: 128 random bits. | Rate limiting belongs at the gateway or reverse proxy, not in the service (rule 5). | Per-IP and per-phone limits on `POST /appointments`, and per-IP limits on the reference endpoints, at the API gateway. |
 | **A lost booking reference cannot be recovered** | The server stores only its hash, and no email is sent. A customer who loses it cannot view or cancel online and must contact the dealership, which has no staff tool to cancel either. | Storing only a hash is the safer trade-off; email is out of scope. | SMS or email verification of the customer's contact details, then a confirmation with a "manage your booking" link that can be re-sent; an authenticated staff cancel. |
 | **The booking reference travels in the URL** | It can end up in browser history or in proxy access logs. | It is the standard "manage your booking" link pattern; the app logs only the templated path (§8). | Move it to a header or a POST body, or make references expire after the appointment. |
-| **Staff endpoints are public** | The day view and Swagger UI are open to anyone, although the day view carries no personal data once guest booking is built. | Authentication is out of scope. | Staff login (see Authentication below). |
+| **Staff endpoints are public** | The day view, Swagger UI, `/v3/api-docs` and `/actuator/prometheus` are open to anyone. None carries personal data, but the metrics show booking and cancellation volumes and the `no_capacity` rate. | Authentication is out of scope. | Staff login (see Authentication below); serve actuator on a separate management port or block it at the gateway. |
 | **A plate is not a permanent vehicle identity** | **Personalised plates** move from one car to another; a **plate transfer** on sale or re-registration leaves the plate linked to the old owner here; **plate reuse** (a plate reissued to another vehicle, or kept by the seller) makes the new car look like the old one. The result is a wrong 422 `VEHICLE_NOT_OWNED_BY_CUSTOMER`, or a booking attached to the old vehicle record with the old make and model. | The plate is the only identifier a guest reliably knows; the VIN is optional. The scheduler never transfers ownership, so a wrong match blocks a booking instead of moving a car between customers. | The DMS/CRM as the source of vehicle identity (VIN-based, with ownership history), and staff tools to correct a record. |
 | **Plates are unique worldwide, not per country** | Two countries could issue the same plate text; the second customer would get 422. Very unlikely with two seeded dealerships. | Keeps one simple unique key. | Unique on `(country_code, registration)`. |
 | **Personal data is collected with no retention rule** | Guest bookings create customer records that are never deleted (GDPR). | MVP scope. | A retention policy and deletion job, decided with the DMS/CRM owner. |
@@ -523,6 +530,8 @@ The code is built test-first (TDD). Each behaviour starts as a failing test draw
 | `GuestBookingApiIT` | Testcontainers + MockMvc | First booking creates a customer and a vehicle. A returning phone number in another format reuses the customer and leaves the stored name and email unchanged. A returning customer with a new plate gets a new vehicle. A known plate of the same customer is reused without changing make or model. A plate of another customer gives 422 with the exact detail and writes nothing. An invalid phone number gives 400 with the exact detail. Each missing required field gives 400. A 409 or 422 leaves no new customer or vehicle behind. Get works by reference; an unknown reference (including a numeric id) gives 404. `GET /customers` is gone. No response contains an internal appointment, customer or vehicle id. The stored appointment links customer, vehicle, technician and bay. |
 | `CancelAppointmentApiIT` | Testcontainers + MockMvc | Cancel by reference returns `CANCELLED` and frees the slot for the same vehicle or another booking; cancelling twice gives 409 `INVALID_STATE`; an appointment that has started gives 422 `APPOINTMENT_ALREADY_STARTED` in the dealership's zone; an unknown, numeric, near-miss or odd reference gives 404 without echoing it; a failed cancel changes no row. |
 | `AvailabilityApiIT` | Testcontainers + MockMvc | Slots every 15 minutes inside opening hours in the dealership's zone, across DST changes and a far-offset zone. Busy technicians or bays, bookings from the previous local day, cancelled appointments and inactive resources are handled. Past slots, a full day, no active bay and a too-long service give an empty list. Every listed quarter hour can be booked and every unlisted one cannot. The 404, 422 and 400 cases, including dates outside years 0001–9999. |
+| `ObservabilityApiIT`, `BookingFailureObservabilityIT` | Testcontainers + MockMvc, `@AutoConfigureMetrics`, output capture | Each booking outcome is counted under the right `outcome`, including the constraint backstop and a failure after the insert; SLO buckets exist; every `ProblemDetail` (framework errors included) has a `traceId`, and an incoming `traceparent` is kept; one ECS JSON line per booking with ids, `traceId` and `spanId`; no personal data, PostgreSQL row detail or booking reference in logs or in the Prometheus scrape; no span exporter. |
+| `OpenApiContractIT` | Testcontainers + MockMvc | Every endpoint is documented with its real status codes, JSON media types and `problem+json` errors per operation; operation ids are stable; the documented VIN pattern accepts what the server accepts; the documented example books (201); `docs/openapi.yaml` equals the generated document. |
 | Concurrent first bookings | added to `ConcurrentBookingIT` | Parallel first-time bookings with the same new phone and plate create exactly one customer row and one vehicle row, with no 500s. |
 | Constraint tests | added to `AppointmentConstraintIT`, plain JDBC | A duplicate phone, plate or booking-reference hash is rejected (SQLSTATE `23505`), and a phone or plate that is not normalised is rejected by the CHECK (SQLSTATE `23514`). The overlap constraints still give `23P01`. |
 

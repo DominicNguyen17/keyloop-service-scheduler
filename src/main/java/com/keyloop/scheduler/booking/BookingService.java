@@ -10,7 +10,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 
+import com.keyloop.scheduler.common.ApiException;
 import com.keyloop.scheduler.common.BusinessRuleException;
 import com.keyloop.scheduler.common.ConflictException;
 import com.keyloop.scheduler.common.InvalidFieldsException;
@@ -27,9 +29,14 @@ import com.keyloop.scheduler.dealership.ServiceBayRepository;
 import com.keyloop.scheduler.dealership.ServiceType;
 import com.keyloop.scheduler.dealership.ServiceTypeRepository;
 import com.keyloop.scheduler.dealership.TechnicianRepository;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
+import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.postgresql.util.PSQLException;
 import org.postgresql.util.ServerErrorMessage;
+import org.slf4j.spi.LoggingEventBuilder;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -39,12 +46,16 @@ import org.springframework.transaction.annotation.Transactional;
  * and vehicle, lets {@link ResourceAllocator} pick a technician and bay, and stores the result. Responses are mapped
  * inside the transaction because open-in-view is off and the entity's associations are lazy.
  */
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class BookingService {
 
 	private static final DateTimeFormatter HH_MM = DateTimeFormatter.ofPattern("HH:mm");
 	private static final String EXCLUSION_VIOLATION = "23P01";
+	private static final String BOOKING_TIMER = "scheduler.booking";
+	private static final String CANCELLED_COUNTER = "scheduler.appointments.cancelled";
+	private static final List<String> OUTCOMES = List.of("confirmed", "no_capacity", "conflict", "rejected", "error");
 
 	private final AppointmentRepository appointments;
 	private final DealershipRepository dealerships;
@@ -54,6 +65,14 @@ public class BookingService {
 	private final TechnicianRepository technicians;
 	private final ServiceBayRepository bays;
 	private final AppointmentMapper mapper;
+	private final MeterRegistry meterRegistry;
+
+	/** Every booking outcome and the cancel counter exist at 0 from startup, before their first event. */
+	@PostConstruct
+	void registerMeters() {
+		OUTCOMES.forEach(outcome -> meterRegistry.timer(BOOKING_TIMER, "outcome", outcome));
+		meterRegistry.counter(CANCELLED_COUNTER);
+	}
 
 	/**
 	 * Checks the rules in the order of design §5 (404, 400, 422, 409), finds or creates the customer by phone and
@@ -64,9 +83,45 @@ public class BookingService {
 	 * then the customer's phone, implicitly, when its insert waits for a concurrent uncommitted insert of the same
 	 * phone; then the vehicle row. Relies on READ COMMITTED: statements after a lock wait see the winner's
 	 * committed row (REPEATABLE READ would break the find-or-create and the pre-checks).
+	 * <p>
+	 * Every call is timed as {@code scheduler.booking} by outcome and writes one INFO line with ids only.
 	 */
 	@Transactional
 	public BookingConfirmation book(BookAppointmentRequest request) {
+		Timer.Sample sample = Timer.start(meterRegistry);
+		BookingReference reference = BookingReference.generate();
+		Appointment appointment;
+		BookingConfirmation confirmation;
+		try {
+			appointment = insert(request, reference.hash());
+			confirmation = mapper.toConfirmation(appointment, reference.token());
+		}
+		catch (ApiException | InvalidFieldsException ex) {
+			String code = ex instanceof ApiException api ? api.getCode() : "VALIDATION_FAILED";
+			String outcome = switch (code) {
+				case "NO_CAPACITY" -> "no_capacity";
+				case "VEHICLE_ALREADY_BOOKED" -> "conflict";
+				default -> "rejected";
+			};
+			recordOutcome(sample, request, outcome).addKeyValue("code", code).log("Booking refused");
+			throw ex;
+		}
+		catch (RuntimeException ex) {
+			recordOutcome(sample, request, "error").addKeyValue("code", "INTERNAL_ERROR").log("Booking failed");
+			throw ex;
+		}
+		// ponytail: recorded after mapping but before commit, so a failed commit still counts as confirmed (and a
+		// cancel as cancelled); move metrics and log to an afterCommit synchronization if that edge ever matters.
+		recordOutcome(sample, request, "confirmed")
+			.addKeyValue("appointmentId", appointment.getId())
+			.addKeyValue("technicianId", appointment.getTechnician().getId())
+			.addKeyValue("bayId", appointment.getServiceBay().getId())
+			.log("Booking confirmed");
+		return confirmation;
+	}
+
+	/** The checks, the find-or-create and the insert of {@link #book}, which owns the transaction. */
+	private Appointment insert(BookAppointmentRequest request, byte[] referenceHash) {
 		// ponytail: per-dealership serialisation caps booking throughput at one dealership; upgrade path is the
 		// exclusion constraints alone plus a bounded retry on 23P01/40P01, without this lock (design §5).
 		Dealership dealership = found(dealerships.findByIdForUpdate(request.dealershipId()), "Dealership",
@@ -86,7 +141,6 @@ public class BookingService {
 		requireVehicleFree(vehicle, requested);
 		Allocation allocation = allocate(dealership, requested, qualifiedTechnicianIds);
 
-		BookingReference reference = BookingReference.generate();
 		Appointment appointment = new Appointment();
 		appointment.setDealership(dealership);
 		appointment.setCustomer(customer);
@@ -94,12 +148,12 @@ public class BookingService {
 		appointment.setServiceType(serviceType);
 		appointment.setTechnician(technicians.getReferenceById(allocation.technicianId()));
 		appointment.setServiceBay(bays.getReferenceById(allocation.bayId()));
-		appointment.setBookingReferenceHash(reference.hash());
+		appointment.setBookingReferenceHash(referenceHash);
 		appointment.setStartTime(requested.start());
 		appointment.setEndTime(requested.end());
 		appointment.setStatus(AppointmentStatus.CONFIRMED);
 		try {
-			return mapper.toConfirmation(appointments.saveAndFlush(appointment), reference.token());
+			return appointments.saveAndFlush(appointment);
 		}
 		catch (DataIntegrityViolationException ex) {
 			throw asConflict(ex, dealership, vehicle, requested);
@@ -136,7 +190,9 @@ public class BookingService {
 							appointment.getStartTime().atZone(zone).toLocalDate()));
 		}
 		appointment.setStatus(AppointmentStatus.CANCELLED);
-		return mapper.toConfirmation(appointment, bookingReference);
+		BookingConfirmation confirmation = mapper.toConfirmation(appointment, bookingReference);
+		meterRegistry.counter(CANCELLED_COUNTER).increment();
+		return confirmation;
 	}
 
 	/**
@@ -166,6 +222,16 @@ public class BookingService {
 		ZoneId zone = ZoneId.of(dealership.getTimeZone());
 		return mapper.toDayView(appointments.findStartingBetween(dealershipId, date.atStartOfDay(zone).toInstant(),
 				date.plusDays(1).atStartOfDay(zone).toInstant()));
+	}
+
+	/** Stops the timer under {@code outcome} and starts the booking log line: ids only, never personal data. */
+	private LoggingEventBuilder recordOutcome(Timer.Sample sample, BookAppointmentRequest request, String outcome) {
+		long durationNanos = sample.stop(meterRegistry.timer(BOOKING_TIMER, "outcome", outcome));
+		return log.atInfo()
+			.addKeyValue("outcome", outcome)
+			.addKeyValue("dealershipId", request.dealershipId())
+			.addKeyValue("serviceTypeId", request.serviceTypeId())
+			.addKeyValue("durationMs", TimeUnit.NANOSECONDS.toMillis(durationNanos));
 	}
 
 	/** Phone in E.164 (national numbers read in the dealership's country), plate normalised, VIN upper case. */

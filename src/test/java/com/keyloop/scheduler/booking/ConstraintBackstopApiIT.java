@@ -4,8 +4,12 @@ import com.keyloop.scheduler.TestcontainersConfiguration;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.micrometer.metrics.test.autoconfigure.AutoConfigureMetrics;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
@@ -13,6 +17,8 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.util.List;
 
@@ -36,12 +42,15 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  */
 @SpringBootTest
 @AutoConfigureMockMvc
+@AutoConfigureMetrics
 @Import(TestcontainersConfiguration.class)
+@ExtendWith(OutputCaptureExtension.class)
 class ConstraintBackstopApiIT {
 
 	private static final String DAY = "2099-01-05";
 	private static final String START = DAY + "T09:00:00Z";
 	private static final String END = DAY + "T09:30:00Z";
+	private static final JsonMapper JSON = JsonMapper.builder().build();
 
 	@Autowired
 	MockMvc mvc;
@@ -145,6 +154,57 @@ class ConstraintBackstopApiIT {
 		assertOnlyFixtureRemains(fixture);
 		assertThat(count("SELECT count(*) FROM customer")).isEqualTo(customers);
 		assertThat(count("SELECT count(*) FROM vehicle")).isEqualTo(vehicles);
+	}
+
+	// ── Phase 7: the backstop is a normal outcome, not an error ────────────
+
+	@Test
+	void shouldCountTheVehicleBackstopAsConflictNotError() throws Exception {
+		// Given — as in the vehicle backstop test
+		long dieter = id("SELECT id FROM technician WHERE name = 'Dieter Müller'");
+		insertConfirmed(berlin, john, focus, dieter, bay(berlin, "Bay 1"));
+		String before = Prometheus.scrape(mvc);
+
+		// When
+		book(london, Guest.JOHN_FOCUS).andExpect(status().isConflict());
+
+		// Then
+		String after = Prometheus.scrape(mvc);
+		assertThat(Prometheus.bookings(after, "conflict") - Prometheus.bookings(before, "conflict")).isEqualTo(1);
+		assertThat(Prometheus.bookings(after, "error") - Prometheus.bookings(before, "error")).isZero();
+	}
+
+	@Test
+	void shouldCountTheTechnicianBackstopAsNoCapacityNotError() throws Exception {
+		// Given — as in the technician backstop test
+		insertConfirmed(london, maria, fiat, alice, londonBay2);
+		String before = Prometheus.scrape(mvc);
+
+		// When
+		book(london, Guest.JOHN_FOCUS).andExpect(status().isConflict());
+
+		// Then
+		String after = Prometheus.scrape(mvc);
+		assertThat(Prometheus.bookings(after, "no_capacity") - Prometheus.bookings(before, "no_capacity"))
+			.isEqualTo(1);
+		assertThat(Prometheus.bookings(after, "error") - Prometheus.bookings(before, "error")).isZero();
+	}
+
+	@Test
+	void shouldLogNoErrorLineWhenTheBackstopIsHandled(CapturedOutput output) throws Exception {
+		// Given — as in the vehicle backstop test
+		long dieter = id("SELECT id FROM technician WHERE name = 'Dieter Müller'");
+		insertConfirmed(berlin, john, focus, dieter, bay(berlin, "Bay 1"));
+		int mark = output.getOut().length();
+
+		// When — a handled 409
+		book(london, Guest.JOHN_FOCUS).andExpect(status().isConflict());
+
+		// Then — no ERROR line (e.g. Hibernate's SqlExceptionHelper) for an expected, handled conflict
+		List<JsonNode> lines = output.getOut().substring(mark).lines().filter(line -> line.startsWith("{"))
+			.map(JSON::readTree).toList();
+		assertThat(lines).as("structured lines logged").isNotEmpty();
+		assertThat(lines).noneSatisfy(line -> assertThat(line.path("log").path("level").asString()).isEqualTo("ERROR"));
 	}
 
 	// ── helpers ────────────────────────────────────────────────────────────

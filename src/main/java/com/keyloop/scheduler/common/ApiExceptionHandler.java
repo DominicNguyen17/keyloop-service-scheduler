@@ -8,6 +8,9 @@ import java.util.Objects;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
+import io.micrometer.tracing.Span;
+import io.micrometer.tracing.Tracer;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.TypeMismatchException;
 import org.springframework.http.HttpHeaders;
@@ -30,15 +33,21 @@ import org.springframework.web.servlet.resource.NoResourceFoundException;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.exc.MismatchedInputException;
 
-/** Turns every failure into an RFC 9457 {@link ProblemDetail} with a {@code code} property. */
+/**
+ * Turns every failure into an RFC 9457 {@link ProblemDetail} with a {@code code} property and the current
+ * {@code traceId}, which links a support ticket to the logs.
+ */
 @Slf4j
 @RestControllerAdvice
+@RequiredArgsConstructor
 public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
 
 	private static final String UNEXPECTED = "An unexpected error occurred";
 
 	/** The first path segment after {@code /api/v1/appointments/}, where a booking reference goes. */
 	private static final Pattern REFERENCE_SEGMENT = Pattern.compile("^(/api/v1/appointments/)[^/]+");
+
+	private final Tracer tracer;
 
 	@ExceptionHandler(ApiException.class)
 	ResponseEntity<ProblemDetail> handleApiException(ApiException ex) {
@@ -60,8 +69,8 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
 	}
 
 	/**
-	 * Every framework exception handled by the base class ends here: gives it a {@code code} and hides the
-	 * framework's text behind a generic message for 5xx.
+	 * Every framework exception handled by the base class ends here: gives it a {@code code} and a {@code traceId}
+	 * and hides the framework's text behind a generic message for 5xx.
 	 */
 	@Override
 	protected ResponseEntity<Object> handleExceptionInternal(Exception ex, Object body, HttpHeaders headers,
@@ -75,6 +84,9 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
 				&& (problem.getProperties() == null || !problem.getProperties().containsKey("code"))) {
 			problem.setProperty("code", statusCode.value() == 400 ? "MALFORMED_REQUEST"
 					: HttpStatus.valueOf(statusCode.value()).name());
+		}
+		if (response != null && response.getBody() instanceof ProblemDetail problem) {
+			addTraceId(problem);
 		}
 		return response;
 	}
@@ -145,7 +157,7 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
 	}
 
 	/** One VALIDATION_FAILED problem for any source of field errors, with the fields in a stable order. */
-	private static ResponseEntity<Object> validationFailed(List<InvalidField> invalidFields) {
+	private ResponseEntity<Object> validationFailed(List<InvalidField> invalidFields) {
 		List<InvalidField> errors = invalidFields.stream()
 			.sorted(Comparator.comparing(InvalidField::field).thenComparing(InvalidField::message))
 			.toList();
@@ -177,14 +189,22 @@ public class ApiExceptionHandler extends ResponseEntityExceptionHandler {
 		return REFERENCE_SEGMENT.matcher(path).replaceFirst("$1{reference}");
 	}
 
-	private static ProblemDetail problemDetail(HttpStatusCode status, String code, String detail) {
+	private ProblemDetail problemDetail(HttpStatusCode status, String code, String detail) {
 		ProblemDetail problem = ProblemDetail.forStatusAndDetail(status, detail);
 		problem.setProperty("code", code);
+		addTraceId(problem);
 		return problem;
 	}
 
+	private void addTraceId(ProblemDetail problem) {
+		Span span = tracer.currentSpan();
+		if (span != null) {
+			problem.setProperty("traceId", span.context().traceId());
+		}
+	}
+
 	/** One entry of the {@code errors} array of a VALIDATION_FAILED problem. */
-	record InvalidField(String field, String message) {
+	public record InvalidField(String field, String message) {
 	}
 
 }

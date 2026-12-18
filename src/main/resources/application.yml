@@ -5,6 +5,10 @@ spring:
     url: ${DB_URL:jdbc:postgresql://localhost:5432/scheduler}
     username: ${DB_USERNAME:scheduler}
     password: ${DB_PASSWORD:scheduler}
+    hikari:
+      data-source-properties:
+        # PostgreSQL's error detail can quote a whole row ("Failing row contains ..."): keep it out of logs
+        logServerErrorDetail: false
   jackson:
     deserialization:
       # 1.9 for an id is an error, not id 1
@@ -23,12 +27,33 @@ spring:
 server:
   shutdown: graceful
 
+logging:
+  structured:
+    format:
+      console: ecs
+
 management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: health,info,prometheus
   endpoint:
     health:
       probes:
         enabled: true
+  metrics:
+    distribution:
+      slo:
+        scheduler.booking: 100ms,250ms,500ms,1s,2s
+  tracing:
+    # No span exporter is bundled, so nothing leaves the process; add one (e.g. OTLP) to export
+    sampling:
+      probability: 1.0
+
+springdoc:
+  default-produces-media-type: application/json
+  writer-with-order-by-keys: true
+  open-api:
+    info:
+      title: Keyloop Unified Service Scheduler API
+      description: Guest booking of service appointments with real-time technician and service bay availability.

@@ -464,3 +464,46 @@ Add one entry per meaningful interaction. Keep it honest: record what the AI got
   - On a throwaway database: availability (39 slots), booking, cancel (200), cancelling again (409), rebooking the slot (201), the 405 with the masked path, the 400 for a year-300000 date, and a past date (empty list). Availability and cancel were also run from PowerShell.
   - In the browser harness: Free times → pick 10:00 → Book → Cancel showed CANCELLED.
 - **Docs:** the design doc is marked Phase 6 built, with the new rules, messages, lock reasoning and test table; README sections for cancel and availability use the examples as run; the `CLAUDE.md` current state and the plan status are updated.
+
+### 2026-12-18 — Phase 7: observability and the API contract
+- **Phase:** Implementation
+- **Tool:** Claude Code (Claude Opus 5.5), with `test-writer` (red, three rounds), `backend-developer` (green, three rounds), and `code-reviewer` and `qa-subagent` in parallel
+- **Prompt:** "Start Phase 7".
+- **Contract first (Claude):** design §8 already listed the metrics, logging and tracing. Claude pinned what was still open before any test:
+  - which response counts as which `outcome` (`confirmed`, `no_capacity`, `conflict`, `rejected`, `error`);
+  - that a request failing Bean Validation never reaches the booking timer;
+  - the fields of the one INFO line per booking;
+  - that `docs/openapi.yaml` is kept equal to the generated document by a test.
+- **Red (round 1):** 18 failing tests in `ObservabilityApiIT`, `OpenApiContractIT` and `UnexpectedErrorApiIT`. Before writing them, the test-writer probed Boot 4.2's real ECS output: the level sits under `log.level`, and MDC and key-value pairs are top-level keys. It also found the Boot 4 test annotations (`@AutoConfigureMetrics`).
+  - Claude checked the log: one test was an *error*, not a failure, but it was the missing `traceId` (a JSON-path exception), so it failed for the right reason.
+- **Green (round 1):**
+  - Dependencies: the Prometheus registry; Micrometer Tracing with the OTel bridge, chosen over the OpenTelemetry starter because the starter would bundle an OTLP exporter; springdoc 3.3.0.
+  - A booking timer and log line in `BookingService`.
+  - `traceId` on every `ProblemDetail`, read from the `Tracer`.
+  - The generated `docs/openapi.yaml`.
+  - Result: 97 unit + 412 IT green. Claude's own build agreed, and the SHA-1 fingerprints showed no test changed.
+- **Reviews:** the booking transaction was unchanged in behaviour: exceptions are rethrown as the same instance, and the 23P01 backstop is labelled correctly. Findings:
+  - **The contract file was not a usable contract:** it said 200 instead of 201, `*/*` media types, no error responses, `list_1` operation ids, and a VIN pattern stricter than the server (springdoc drops the case-insensitive flag).
+  - **A failure after the insert would be counted `confirmed`:** the metric was recorded before the response was mapped.
+  - **PostgreSQL's error detail ("Failing row contains (…, name, phone)") could reach the 500 log.**
+  - **No latency histogram**, so the timer could not serve the SLO §8 claims.
+  - **The raw booking reference is a span attribute (`http.url`).** That is harmless while nothing is exported, so Claude documented a warning instead of adding code.
+  - **Smaller items:** test gaps on refusal-path log privacy, unmatched paths in the scrape, and more framework errors.
+- **Mistakes caught in round 2:**
+  - Claude expected Hibernate to log an ERROR on a handled constraint conflict and planned to silence it. The test showed it doesn't in Boot 4.2, so no config was added and the doc sentence was corrected.
+  - The test-writer's PostgreSQL-detail test put the personal data in the SQL text as literals, so no driver setting could ever make it pass. Claude spotted this before green, and the test was changed to bind parameters, as production uses. It then failed only on PostgreSQL's `Detail`.
+- **Red/green (round 2):** 9 failing tests, plus pins for every other finding. Green added:
+  - `ApiProblem` (a documentation-only schema), per-operation error responses, 201 with `Location`, JSON media types and stable operation names;
+  - recording the outcome after mapping, and `Booking failed` for errors;
+  - SLO buckets;
+  - `logServerErrorDetail=false`.
+  - Result: 97 unit + 431 IT, with no test changed.
+- **Gate (Claude):**
+  - `./mvnw -B clean verify` twice, both green, no `40P01`, and no "Failing row" anywhere in the logs.
+  - Ran the README's regenerate command in PowerShell.
+  - On the running app:
+    - the 400 carried a `traceId`, and the "Booking refused" JSON log line had the same id;
+    - a `traceparent` header's id came back on a 404;
+    - the scrape showed the outcome series;
+    - Swagger UI redirected to the UI and booked a guest (201).
+  - Swagger UI's generated request example was gibberish (built from the validation patterns). Claude added a third small red/green round: a test POSTs the documented example and expects 201, and the example is README scenario a.

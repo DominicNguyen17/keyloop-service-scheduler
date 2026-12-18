@@ -15,7 +15,7 @@ class DealershipController {
 	private final DealershipService dealershipService;
 
 	@GetMapping("/dealerships")
-	List<DealershipResponse> list() {
+	List<DealershipResponse> listDealerships() {
 		return dealershipService.list();
 	}
 
