@@ -578,3 +578,16 @@ Add one entry per meaningful interaction. Keep it honest: record what the AI got
 - **Documentation:** the README gained cURL commands for the other GET endpoints, a `NO_CAPACITY` scenario and a table of other errors. The design doc's broken table, component roles and sequence diagram were corrected. `docs/openapi.yaml` was regenerated; only the text pattern changed.
 - **Verification:** every new README request was sent to a throwaway Docker stack and the answers copied from it. `./mvnw clean verify` passed: 100 unit and 447 integration tests.
 - **Still to do in Phase 8:** the final clean-clone check.
+
+### 2026-12-18 — Phase 8, part 4: clean-clone check
+- **Phase:** Implementation
+- **Tool:** Claude Code (Claude Opus 5.5)
+- **Prompt:** "Run the check"
+- **AI output:** a fresh clone of `main` from GitHub (commit `2545852`) in a temporary folder, following only the README. The working copy was not deleted, as the plan had suggested; it was simply not used.
+- **Verification:**
+  - `./mvnw clean verify` with an empty Maven cache passed: 100 unit and 447 integration tests. The README's other Maven commands passed too, and the regenerated `docs/openapi.yaml` was unchanged.
+  - The app started with all three run options, and a script sent the README's documented requests to each. It took the request bodies and expected answers from the README itself, and every answer matched.
+  - Steps 1 to 5 of `docs/manual-testing.md` gave the expected results through the API, and one booking was made on the test page. Bookings survived `docker compose down` and `up`.
+  - The links between the documents work, and the diagrams render on GitHub.
+- **Not checked:** the default ports 8080 and 5432, because both were in use on this PC. The README's port variables were used for Docker, and `SERVER_PORT` for the Maven options.
+- **Decision:** no code change was needed. The brief's deliverables are ticked off in `docs/implementation-plan.md`; only the video is left.
