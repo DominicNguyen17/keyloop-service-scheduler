@@ -1,12 +1,12 @@
 # System Design: Unified Service Scheduler (Keyloop Scenario A)
 
-> **Status, 2026-12-18.** This document is the source of truth for the design. Phases 0–7 of `docs/implementation-plan.md` are built: guest booking (Phase 5), cancel by booking reference and availability (Phase 6), and observability with the API contract (Phase 7). An id-based cancel will never be built. Phase 8 is in progress: the Docker packaging and the final code review are done; the clean-clone check is next.
+> **Status, 2026-12-18.** This document is the source of truth for the design. All phases (0–8) of `docs/implementation-plan.md` are done, including guest booking (Phase 5), cancel by booking reference and availability (Phase 6), observability with the API contract (Phase 7), and Docker packaging with the final checks (Phase 8). An id-based cancel will never be built.
 
 ## 1. Problem and scope
 
 The scheduler replaces manual booking of service appointments at car dealerships. **Customers book online themselves**, so they no longer need to phone the dealership or visit the showroom. A customer asks for a service for their vehicle at a dealership at a chosen time. The system confirms the appointment only if a **service bay** and a **qualified technician** are both free for the **whole service duration**. It then stores an appointment that links the customer, vehicle, technician and bay.
 
-**Layer implemented:** the backend (REST API and PostgreSQL). The client side is stubbed with the OpenAPI spec and Swagger UI, plus cURL examples in the README.
+**Layer implemented:** the backend (REST API and PostgreSQL). The client side is stubbed with a small test page, the OpenAPI spec and Swagger UI, plus cURL examples in the README.
 
 **In scope:**
 - book an appointment as a guest: no account, just contact details and the vehicle's registration plate

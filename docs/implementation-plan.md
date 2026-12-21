@@ -2,7 +2,7 @@
 
 The build follows `CLAUDE.md` (rules 1–9) and `docs/system-design.md`, which is the source of truth for the design. Every phase is **test-driven**.
 
-**Status (2026-12-18):** Phases 0–7 are built, and Phase 8 is in progress (Docker packaging and final code review done; the clean-clone check is left). Guest booking was approved after Phase 4, so it was inserted as **Phase 5**, before cancel. Cancel and availability moved to Phase 6, and cancel is built by booking reference only. Observability and packaging moved to Phases 7 and 8.
+**Status (2026-12-18):** Phases 0–8 are done. Guest booking was approved after Phase 4, so it was inserted as **Phase 5**, before cancel. Cancel and availability moved to Phase 6, and cancel is built by booking reference only. Observability and packaging moved to Phases 7 and 8.
 
 ## How every phase runs (TDD loop)
 
@@ -224,6 +224,22 @@ Tests and code come from different agents. That way the implementer cannot weake
 - `docs/system-design.md`: update any parts that drifted during the build.
 - Final review: run `code-reviewer` over the whole codebase and `qa-subagent` against the acceptance criteria. Then a clean-clone check: delete the working copy, clone it, follow the README only.
 - **Done when:** the clean clone builds and passes, the compose stack serves a booking, and every brief deliverable is ticked off.
+
+**Deliverables of the brief (checked 2026-12-18 on a clean clone of `main`):**
+
+| Deliverable | Where | Status |
+|---|---|---|
+| Design: architecture diagram, component roles | `docs/system-design.md` §3 | Done |
+| Design: data flow | `docs/system-design.md` §5 | Done |
+| Design: technologies with justifications | `docs/system-design.md` §7 | Done |
+| Design: observability strategy | `docs/system-design.md` §8 | Done |
+| Design: how GenAI helped | `docs/system-design.md` §12 | Done |
+| Design: assumptions | `docs/system-design.md` §2 | Done |
+| REST API with a persistent database; client side stubbed | the service; test page, cURL examples, `docs/openapi.yaml` | Done |
+| README: build, run and test | `README.md`, Build, run and test | Done |
+| README: AI Collaboration Narrative | `README.md`, AI Collaboration Narrative | Done |
+| Tests for the core business logic | `src/test`, described in `README.md`, Tests | Done |
+| Video, 5–10 minutes | submitted separately, not in this repository | To do |
 
 ---
 
